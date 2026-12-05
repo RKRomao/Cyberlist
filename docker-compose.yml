@@ -1,0 +1,99 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cybernews-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cybernews}
+      POSTGRES_USER: ${POSTGRES_USER:-cybernews}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cybernews}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cybernews} -d ${POSTGRES_DB:-cybernews}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    networks:
+      - cybernet
+
+  redis:
+    image: redis:7-alpine
+    container_name: cybernews-redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - cybernet
+
+  classifier:
+    build:
+      context: ./services/classifier
+    image: cybernews/classifier:latest
+    container_name: cybernews-classifier
+    restart: unless-stopped
+    networks:
+      - cybernet
+
+  crawler:
+    build:
+      context: ./services/crawler
+    image: cybernews/crawler:latest
+    container_name: cybernews-crawler
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cybernews}:${POSTGRES_PASSWORD:-cybernews}@postgres:5432/${POSTGRES_DB:-cybernews}
+      REDIS_URL: redis://redis:6379/0
+      CLASSIFIER_URL: http://classifier:8001
+      CRAWL_INTERVAL_SECONDS: ${CRAWL_INTERVAL_SECONDS:-900}
+      MAX_ITEMS_PER_SOURCE: ${MAX_ITEMS_PER_SOURCE:-20}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      classifier:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - cybernet
+
+  api:
+    build:
+      context: ./services/api
+    image: cybernews/api:latest
+    container_name: cybernews-api
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-cybernews}:${POSTGRES_PASSWORD:-cybernews}@postgres:5432/${POSTGRES_DB:-cybernews}
+      REDIS_URL: redis://redis:6379/0
+      CRAWLER_URL: http://crawler:8002
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - cybernet
+
+  frontend:
+    build:
+      context: ./services/frontend
+    image: cybernews/frontend:latest
+    container_name: cybernews-frontend
+    ports:
+      - "0.0.0.0:${APP_PORT:-8080}:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+    networks:
+      - cybernet
+
+volumes:
+  pgdata:
+
+networks:
+  cybernet:
+    driver: bridge

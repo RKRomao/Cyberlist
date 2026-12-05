@@ -1,0 +1,72 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crawler
+  namespace: cybernews
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: crawler
+  template:
+    metadata:
+      labels:
+        app: crawler
+    spec:
+      containers:
+        - name: crawler
+          image: cybernews/crawler:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8002
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: cybernews-secret
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: cybernews-config
+                  key: REDIS_URL
+            - name: CLASSIFIER_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: cybernews-config
+                  key: CLASSIFIER_URL
+            - name: CRAWL_INTERVAL_SECONDS
+              valueFrom:
+                configMapKeyRef:
+                  name: cybernews-config
+                  key: CRAWL_INTERVAL_SECONDS
+            - name: MAX_ITEMS_PER_SOURCE
+              valueFrom:
+                configMapKeyRef:
+                  name: cybernews-config
+                  key: MAX_ITEMS_PER_SOURCE
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "192Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8002
+            initialDelaySeconds: 10
+            periodSeconds: 15
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: crawler
+  namespace: cybernews
+spec:
+  selector:
+    app: crawler
+  ports:
+    - port: 8002
+      targetPort: 8002

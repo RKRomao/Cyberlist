@@ -1,0 +1,252 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import Header from "./components/Header";
+import CategoryBar from "./components/CategoryBar";
+import NewsCard from "./components/NewsCard";
+import InlineFeedPage from "./components/InlineFeedPage";
+import ArticleModal from "./components/ArticleModal";
+import EndOfFeed from "./components/EndOfFeed";
+import { Loader2, ShieldAlert } from "lucide-react";
+
+function getInitialPage() {
+  return window.location.pathname.startsWith("/linha") ? "linha" : "feed";
+}
+
+export default function App() {
+  const [activePage, setActivePage] = useState(getInitialPage);
+  const [articles, setArticles] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(true);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+
+  const [stats, setStats] = useState(null);
+  const [selectedCategory, setSelectedCategory] = useState("all");
+  const [selectedSource, setSelectedSource] = useState("all");
+  const [selectedSeverity, setSelectedSeverity] = useState("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [todayOnly, setTodayOnly] = useState(false);
+
+  const [activeArticleId, setActiveArticleId] = useState(null);
+  const [isCrawling, setIsCrawling] = useState(false);
+
+  const sentinelRef = useRef(null);
+  const tzOffset = -new Date().getTimezoneOffset();
+  const pageSize = activePage === "linha" ? 50 : 18;
+
+  const handleNavigate = useCallback((page) => {
+    setActivePage(page);
+    const targetPath = page === "linha" ? "/linha" : "/";
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, "", targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setActivePage(getInitialPage());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedQuery(searchQuery), 300);
+    return () => clearTimeout(t);
+  }, [searchQuery]);
+
+  const fetchStats = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/stats/daily?tz_offset_minutes=${tzOffset}`);
+      if (res.ok) {
+        const data = await res.json();
+        setStats(data);
+        setIsCrawling(Boolean(data?.last_crawl?.is_running));
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }, [tzOffset]);
+
+  const fetchArticles = useCallback(
+    async (offset = 0, append = false) => {
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+
+      const params = new URLSearchParams({
+        limit: String(pageSize),
+        offset: String(offset),
+        tz_offset_minutes: String(tzOffset),
+        today_only: String(todayOnly),
+      });
+      if (selectedCategory !== "all") params.set("category", selectedCategory);
+      if (selectedSource !== "all") params.set("source", selectedSource);
+      if (selectedSeverity !== "all") params.set("severity", selectedSeverity);
+      if (debouncedQuery.trim()) params.set("q", debouncedQuery.trim());
+
+      try {
+        const res = await fetch(`/api/articles?${params.toString()}`);
+        if (res.ok) {
+          const data = await res.json();
+          setArticles((prev) => (append ? [...prev, ...data.items] : data.items));
+          setTotal(data.total);
+          setHasMore(data.has_more);
+        }
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [pageSize, selectedCategory, selectedSource, selectedSeverity, debouncedQuery, todayOnly, tzOffset]
+  );
+
+  useEffect(() => {
+    fetchStats();
+    const interval = setInterval(fetchStats, 20000);
+    return () => clearInterval(interval);
+  }, [fetchStats]);
+
+  useEffect(() => {
+    fetchArticles(0, false);
+  }, [fetchArticles]);
+
+  useEffect(() => {
+    if (!hasMore || loading || loadingMore) return;
+    const el = sentinelRef.current;
+    if (!el) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries[0].isIntersecting && hasMore && !loadingMore) {
+          fetchArticles(articles.length, true);
+        }
+      },
+      { rootMargin: "240px" }
+    );
+
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [hasMore, loading, loadingMore, articles.length, fetchArticles]);
+
+  const handleTriggerCrawl = async () => {
+    setIsCrawling(true);
+    try {
+      await fetch("/api/crawl", { method: "POST" });
+      setTimeout(() => {
+        fetchStats();
+        fetchArticles(0, false);
+      }, 4000);
+    } catch {
+      setIsCrawling(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-black text-zinc-100">
+      <Header
+        activePage={activePage}
+        onNavigate={handleNavigate}
+        stats={stats}
+        searchQuery={searchQuery}
+        onSearchChange={setSearchQuery}
+        todayOnly={todayOnly}
+        onToggleTodayOnly={() => setTodayOnly((v) => !v)}
+        selectedSource={selectedSource}
+        onSourceChange={setSelectedSource}
+        isCrawling={isCrawling}
+        onTriggerCrawl={handleTriggerCrawl}
+      />
+
+      <CategoryBar
+        selectedCategory={selectedCategory}
+        onSelectCategory={setSelectedCategory}
+        stats={stats}
+      />
+
+      <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        {loading ? (
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+            {Array.from({ length: 6 }).map((_, i) => (
+              <div
+                key={i}
+                className="h-96 animate-pulse rounded-2xl border border-zinc-900 bg-zinc-950"
+              />
+            ))}
+          </div>
+        ) : articles.length === 0 ? (
+          <div className="flex flex-col items-center justify-center rounded-2xl border border-zinc-900 bg-zinc-950/60 px-6 py-20 text-center">
+            <ShieldAlert className="mb-3 h-10 w-10 text-zinc-600" />
+            <h2 className="text-base font-semibold text-zinc-200">
+              Nenhuma notícia encontrada
+            </h2>
+            <p className="mt-1 max-w-md text-sm text-zinc-500">
+              {stats?.total_count === 0
+                ? "O crawler está a recolher as primeiras notícias de cibersegurança. Aguarda alguns segundos ou clica em Atualizar."
+                : "Tenta limpar os filtros de pesquisa, categoria ou nível de perigo."}
+            </p>
+            {selectedSeverity !== "all" && (
+              <button
+                type="button"
+                onClick={() => setSelectedSeverity("all")}
+                className="mt-4 rounded-xl border border-zinc-800 bg-zinc-950 px-4 py-2 text-xs text-zinc-200 hover:border-zinc-700"
+              >
+                Mostrar todos os níveis de perigo
+              </button>
+            )}
+          </div>
+        ) : (
+          <>
+            {activePage === "linha" ? (
+              <InlineFeedPage
+                articles={articles}
+                stats={stats}
+                selectedSeverity={selectedSeverity}
+                onSelectSeverity={setSelectedSeverity}
+                onOpenArticle={(id) => setActiveArticleId(id)}
+              />
+            ) : (
+              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                {articles.map((article) => (
+                  <NewsCard
+                    key={article.id}
+                    article={article}
+                    onOpen={(id) => setActiveArticleId(id)}
+                  />
+                ))}
+              </div>
+            )}
+
+            {/* Sentinel for infinite scroll */}
+            <div ref={sentinelRef} className="h-4" />
+
+            {loadingMore && (
+              <div className="my-8 flex items-center justify-center gap-2 text-sm text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                A carregar mais notícias...
+              </div>
+            )}
+
+            {hasMore && !loadingMore && (
+              <div className="my-8 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => fetchArticles(articles.length, true)}
+                  className="rounded-xl border border-zinc-800 bg-zinc-950 px-5 py-2.5 text-sm font-medium text-zinc-200 transition hover:border-zinc-700 hover:bg-zinc-900"
+                >
+                  Carregar mais notícias ({articles.length} / {total})
+                </button>
+              </div>
+            )}
+
+            {/* Marca a dizer que o feed acabou */}
+            {!hasMore && <EndOfFeed totalCount={total} />}
+          </>
+        )}
+      </main>
+
+      <ArticleModal
+        articleId={activeArticleId}
+        onClose={() => setActiveArticleId(null)}
+      />
+    </div>
+  );
+}

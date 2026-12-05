@@ -1,0 +1,23 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cybernews-config
+  namespace: cybernews
+data:
+  POSTGRES_DB: "cybernews"
+  POSTGRES_USER: "cybernews"
+  REDIS_URL: "redis://redis:6379/0"
+  CLASSIFIER_URL: "http://classifier:8001"
+  CRAWLER_URL: "http://crawler:8002"
+  CRAWL_INTERVAL_SECONDS: "900"
+  MAX_ITEMS_PER_SOURCE: "20"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: cybernews-secret
+  namespace: cybernews
+type: Opaque
+stringData:
+  POSTGRES_PASSWORD: "cybernews"
+  DATABASE_URL: "postgresql://cybernews:cybernews@postgres:5432/cybernews"
