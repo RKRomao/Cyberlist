@@ -5,10 +5,19 @@ import NewsCard from "./components/NewsCard";
 import InlineFeedPage from "./components/InlineFeedPage";
 import ArticleModal from "./components/ArticleModal";
 import EndOfFeed from "./components/EndOfFeed";
+import {
+  IS_STATIC_MODE,
+  fetchArticlesList,
+  fetchStatsData,
+  triggerManualCrawl,
+} from "./utils/api";
 import { Loader2, ShieldAlert } from "lucide-react";
 
 function getInitialPage() {
-  return window.location.pathname.startsWith("/linha") ? "linha" : "feed";
+  if (window.location.hash === "#/linha" || window.location.pathname.endsWith("/linha")) {
+    return "linha";
+  }
+  return "feed";
 }
 
 export default function App() {
@@ -36,17 +45,25 @@ export default function App() {
 
   const handleNavigate = useCallback((page) => {
     setActivePage(page);
-    const targetPath = page === "linha" ? "/linha" : "/";
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({}, "", targetPath);
+    if (IS_STATIC_MODE) {
+      window.location.hash = page === "linha" ? "#/linha" : "#/";
+    } else {
+      const targetPath = page === "linha" ? "/linha" : "/";
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState({}, "", targetPath);
+      }
     }
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, []);
 
   useEffect(() => {
-    const onPopState = () => setActivePage(getInitialPage());
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    const onRouteChange = () => setActivePage(getInitialPage());
+    window.addEventListener("popstate", onRouteChange);
+    window.addEventListener("hashchange", onRouteChange);
+    return () => {
+      window.removeEventListener("popstate", onRouteChange);
+      window.removeEventListener("hashchange", onRouteChange);
+    };
   }, []);
 
   useEffect(() => {
@@ -54,43 +71,38 @@ export default function App() {
     return () => clearTimeout(t);
   }, [searchQuery]);
 
-  const fetchStats = useCallback(async () => {
-    try {
-      const res = await fetch(`/api/stats/daily?tz_offset_minutes=${tzOffset}`);
-      if (res.ok) {
-        const data = await res.json();
+  const fetchStats = useCallback(
+    async (forceRefresh = false) => {
+      try {
+        const data = await fetchStatsData({ tzOffset, forceRefresh });
         setStats(data);
         setIsCrawling(Boolean(data?.last_crawl?.is_running));
+      } catch {
+        // ignore transient network errors
       }
-    } catch {
-      // ignore transient network errors
-    }
-  }, [tzOffset]);
+    },
+    [tzOffset]
+  );
 
   const fetchArticles = useCallback(
     async (offset = 0, append = false) => {
       if (append) setLoadingMore(true);
       else setLoading(true);
 
-      const params = new URLSearchParams({
-        limit: String(pageSize),
-        offset: String(offset),
-        tz_offset_minutes: String(tzOffset),
-        today_only: String(todayOnly),
-      });
-      if (selectedCategory !== "all") params.set("category", selectedCategory);
-      if (selectedSource !== "all") params.set("source", selectedSource);
-      if (selectedSeverity !== "all") params.set("severity", selectedSeverity);
-      if (debouncedQuery.trim()) params.set("q", debouncedQuery.trim());
-
       try {
-        const res = await fetch(`/api/articles?${params.toString()}`);
-        if (res.ok) {
-          const data = await res.json();
-          setArticles((prev) => (append ? [...prev, ...data.items] : data.items));
-          setTotal(data.total);
-          setHasMore(data.has_more);
-        }
+        const data = await fetchArticlesList({
+          limit: pageSize,
+          offset,
+          tzOffset,
+          todayOnly,
+          category: selectedCategory,
+          source: selectedSource,
+          severity: selectedSeverity,
+          query: debouncedQuery,
+        });
+        setArticles((prev) => (append ? [...prev, ...data.items] : data.items));
+        setTotal(data.total);
+        setHasMore(data.has_more);
       } finally {
         setLoading(false);
         setLoadingMore(false);
@@ -100,8 +112,8 @@ export default function App() {
   );
 
   useEffect(() => {
-    fetchStats();
-    const interval = setInterval(fetchStats, 20000);
+    fetchStats(false);
+    const interval = setInterval(() => fetchStats(false), 20000);
     return () => clearInterval(interval);
   }, [fetchStats]);
 
@@ -130,11 +142,17 @@ export default function App() {
   const handleTriggerCrawl = async () => {
     setIsCrawling(true);
     try {
-      await fetch("/api/crawl", { method: "POST" });
-      setTimeout(() => {
-        fetchStats();
-        fetchArticles(0, false);
-      }, 4000);
+      const res = await triggerManualCrawl();
+      if (res?.staticRefreshed) {
+        await fetchStats(true);
+        await fetchArticles(0, false);
+        setIsCrawling(false);
+      } else {
+        setTimeout(() => {
+          fetchStats(false);
+          fetchArticles(0, false);
+        }, 4000);
+      }
     } catch {
       setIsCrawling(false);
     }

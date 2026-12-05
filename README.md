@@ -50,3 +50,19 @@ kubectl apply -k k8s/
 ```
 
 Aceder a partir de qualquer dispositivo na rede em `http://<IP-DO-NÓ>:30080`.
+
+## Publicar no GitHub Pages (Automático)
+
+O workflow [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) corre automaticamente em cada `push` para `main`/`master` e de **hora a hora** (`schedule`) para atualizar as notícias no GitHub Pages:
+
+1. Inicializa o repositório e faz push para o GitHub:
+   ```bash
+   git init -b main
+   git add .
+   git commit -m "CyberSec.feed"
+   git remote add origin https://github.com/<TEU-USER>/<TEU-REPO>.git
+   git push -u origin main
+   ```
+2. No repositório GitHub, vai a **Settings → Pages → Build and deployment → Source** e escolhe **GitHub Actions**.
+3. O workflow executa `scripts/generate_static_feed.py`, gera o JSON completo dos artigos, imagens fallback e estatísticas, compila o frontend com `VITE_STATIC_MODE=true` e publica em `https://<TEU-USER>.github.io/<TEU-REPO>/`.
+

@@ -6,6 +6,7 @@ import {
   SEVERITY_ORDER,
   formatRelativeOrDate,
 } from "../utils/categories";
+import { getFallbackImageUrl, resolveArticleImageUrl } from "../utils/api";
 
 function DangerMeter({ level, color }) {
   return (
@@ -25,8 +26,8 @@ function DangerMeter({ level, color }) {
 }
 
 function RowThumb({ article }) {
-  const fallback = `/api/image?cat=${encodeURIComponent(article.primary_category || "software")}`;
-  const [src, setSrc] = useState(article.image_url || fallback);
+  const fallback = getFallbackImageUrl(article.primary_category || "software");
+  const [src, setSrc] = useState(() => resolveArticleImageUrl(article));
 
   return (
     <img

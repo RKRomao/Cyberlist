@@ -1,10 +1,11 @@
 import React, { useState } from "react";
 import { Clock, ArrowUpRight } from "lucide-react";
 import { CATEGORY_MAP, SEVERITY_STYLES, formatRelativeOrDate } from "../utils/categories";
+import { getFallbackImageUrl, resolveArticleImageUrl } from "../utils/api";
 
 export default function NewsCard({ article, onOpen }) {
-  const fallbackImg = `/api/image?cat=${encodeURIComponent(article.primary_category || "software")}`;
-  const [imgSrc, setImgSrc] = useState(article.image_url || fallbackImg);
+  const fallbackImg = getFallbackImageUrl(article.primary_category || "software");
+  const [imgSrc, setImgSrc] = useState(() => resolveArticleImageUrl(article));
   const cat = CATEGORY_MAP[article.primary_category] || CATEGORY_MAP.software;
   const sevStyle = SEVERITY_STYLES[article.severity] || SEVERITY_STYLES.INFO;
 

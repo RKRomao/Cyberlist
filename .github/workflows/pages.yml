@@ -1,0 +1,82 @@
+name: Deploy CyberSec.feed to GitHub Pages
+
+on:
+  push:
+    branches: ["main", "master"]
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: |
+            services/crawler/requirements.txt
+            services/classifier/requirements.txt
+
+      - name: Install crawler and classifier dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r services/crawler/requirements.txt -r services/classifier/requirements.txt
+
+      - name: Crawl cybersecurity sources and build static JSON feed
+        run: |
+          python scripts/generate_static_feed.py \
+            --out-dir services/frontend/public \
+            --existing-url "${{ steps.pages.outputs.base_url }}"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: services/frontend/package.json
+
+      - name: Build frontend for GitHub Pages
+        working-directory: services/frontend
+        env:
+          VITE_STATIC_MODE: "true"
+        run: |
+          BASE_PATH="${{ steps.pages.outputs.base_path }}"
+          if [ -z "$BASE_PATH" ]; then
+            export VITE_BASE_PATH="/"
+          else
+            export VITE_BASE_PATH="${BASE_PATH%/}/"
+          fi
+          npm install
+          npm run build
+          cp dist/index.html dist/404.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: services/frontend/dist
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

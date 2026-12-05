@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { X, ExternalLink, Clock, User, Calendar } from "lucide-react";
 import { CATEGORY_MAP, SEVERITY_STYLES, formatFullDateTime } from "../utils/categories";
+import { fetchArticleDetail, getFallbackImageUrl, resolveArticleImageUrl } from "../utils/api";
 
 export default function ArticleModal({ articleId, onClose }) {
   const [article, setArticle] = useState(null);
@@ -13,11 +14,7 @@ export default function ArticleModal({ articleId, onClose }) {
     setLoading(true);
     setError(null);
 
-    fetch(`/api/articles/${articleId}`)
-      .then((res) => {
-        if (!res.ok) throw new Error("Não foi possível carregar a notícia.");
-        return res.json();
-      })
+    fetchArticleDetail(articleId)
       .then((data) => {
         if (active) {
           setArticle(data);
@@ -163,8 +160,12 @@ export default function ArticleModal({ articleId, onClose }) {
             {/* Hero Image */}
             <div className="mb-8 overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
               <img
-                src={article.image_url}
+                src={resolveArticleImageUrl(article)}
                 alt={article.title}
+                onError={(e) => {
+                  const fb = getFallbackImageUrl(article.primary_category);
+                  if (e.currentTarget.src !== fb) e.currentTarget.src = fb;
+                }}
                 className="max-h-[420px] w-full object-cover"
               />
             </div>
