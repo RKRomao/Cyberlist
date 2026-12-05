@@ -35,6 +35,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [todayOnly, setTodayOnly] = useState(false);
+  const [crossOnly, setCrossOnly] = useState(false);
 
   const [activeArticleId, setActiveArticleId] = useState(null);
   const [isCrawling, setIsCrawling] = useState(false);
@@ -95,6 +96,7 @@ export default function App() {
           offset,
           tzOffset,
           todayOnly,
+          crossOnly,
           category: selectedCategory,
           source: selectedSource,
           severity: selectedSeverity,
@@ -108,7 +110,7 @@ export default function App() {
         setLoadingMore(false);
       }
     },
-    [pageSize, selectedCategory, selectedSource, selectedSeverity, debouncedQuery, todayOnly, tzOffset]
+    [pageSize, selectedCategory, selectedSource, selectedSeverity, debouncedQuery, todayOnly, crossOnly, tzOffset]
   );
 
   useEffect(() => {
@@ -168,6 +170,8 @@ export default function App() {
         onSearchChange={setSearchQuery}
         todayOnly={todayOnly}
         onToggleTodayOnly={() => setTodayOnly((v) => !v)}
+        crossOnly={crossOnly}
+        onToggleCrossOnly={() => setCrossOnly((v) => !v)}
         selectedSource={selectedSource}
         onSourceChange={setSelectedSource}
         isCrawling={isCrawling}
@@ -264,6 +268,7 @@ export default function App() {
       <ArticleModal
         articleId={activeArticleId}
         onClose={() => setActiveArticleId(null)}
+        onSwitchArticle={(id) => setActiveArticleId(id)}
       />
     </div>
   );

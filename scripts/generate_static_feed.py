@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
-Static feed generator for GitHub Pages deployment.
-Reuses the exact crawler and classifier microservices logic without requiring Postgres/Redis.
-Outputs:
-  <out_dir>/data/articles.json        (list metadata for feed & inline view)
-  <out_dir>/data/articles/<id>.json   (full article HTML/text for clickable reader)
-  <out_dir>/data/stats.json           (precomputed stats & daily series)
-  <out_dir>/data/fallback-<cat>.svg   (dark SVG fallback artwork per category)
+Static feed + JSON database generator for GitHub Pages deployment.
+Maintains a persistent JSON database at database/news_db.json containing full
+historical cybersecurity articles since 2026-10-01 with cross-source references.
+Outputs static web bundle to <out_dir>/data/:
+  - articles.json         (list metadata + cross_refs)
+  - articles/<id>.json    (full article HTML/text + cross_refs)
+  - stats.json            (daily counters, severity breakdown, full daily series)
+  - fallback-<cat>.svg    (dark SVG fallback artwork per category)
 """
 import argparse
 import asyncio
@@ -14,15 +15,15 @@ import hashlib
 import importlib.util
 import json
 import math
-import os
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
 import httpx
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT_DIR / "services" / "crawler"))
 
 
 def load_module(name: str, file_path: Path):
@@ -35,6 +36,7 @@ def load_module(name: str, file_path: Path):
 
 classifier_mod = load_module("classifier_app", ROOT_DIR / "services" / "classifier" / "app.py")
 crawler_mod = load_module("crawler_app", ROOT_DIR / "services" / "crawler" / "app.py")
+cross_ref_mod = load_module("cross_ref", ROOT_DIR / "services" / "crawler" / "cross_ref.py")
 api_mod = load_module("api_app", ROOT_DIR / "services" / "api" / "app.py")
 
 
@@ -43,22 +45,40 @@ def stable_int_id(url: str) -> int:
     return int(digest[:12], 16)
 
 
-async def fetch_existing_archive(existing_url: str) -> List[Dict[str, Any]]:
-    if not existing_url:
-        return []
+def load_json_database(db_path: Path) -> Dict[str, Dict[str, Any]]:
+    if not db_path.exists():
+        return {}
     try:
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            r = await client.get(existing_url, timeout=10.0)
-            if r.status_code == 200:
-                data = r.json()
-                if isinstance(data, list):
-                    return data
-    except Exception:
-        pass
-    return []
+        raw = json.loads(db_path.read_text(encoding="utf-8"))
+        items = raw.get("articles", raw) if isinstance(raw, dict) else raw
+        if isinstance(items, list):
+            return {item["url"]: item for item in items if isinstance(item, dict) and item.get("url")}
+    except Exception as exc:
+        print(f"[WARN] Could not load JSON DB {db_path}: {exc}", file=sys.stderr)
+    return {}
 
 
-async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_archive: int = 400):
+def save_json_database(db_path: Path, items: List[Dict[str, Any]]):
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema_version": 2,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "since": crawler_mod.BACKFILL_SINCE,
+        "total_articles": len(items),
+        "articles": items,
+    }
+    db_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    size_mb = db_path.stat().st_size / (1024 * 1024)
+    print(f"JSON database saved: {len(items)} articles ({size_mb:.2f} MB) -> {db_path}")
+
+
+async def build_static_bundle(
+    out_dir: Path,
+    db_path: Path,
+    existing_base_url: str = "",
+    force_backfill: bool = False,
+    max_archive: int = 2500,
+):
     data_dir = out_dir / "data"
     articles_dir = data_dir / "articles"
     articles_dir.mkdir(parents=True, exist_ok=True)
@@ -68,26 +88,20 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
         svg = api_mod.build_fallback_svg(cat_id, title="CyberSec Feed", source="CYBERSEC.FEED", severity="INFO")
         (data_dir / f"fallback-{cat_id}.svg").write_bytes(svg)
 
-    async with httpx.AsyncClient(follow_redirects=True) as client:
-        tasks = [crawler_mod.fetch_cybersecuritynews_wp(client)]
-        for name, domain, feed_url, hdrs, scrape_full in crawler_mod.RSS_SOURCES:
-            tasks.append(crawler_mod.fetch_rss_source(client, name, domain, feed_url, hdrs, scrape_full))
+    by_url = load_json_database(db_path)
+    has_october = any((it.get("published_at") or "").startswith("2026-10-") for it in by_url.values())
+    do_backfill = force_backfill or len(by_url) < 250 or not has_october
 
-        batches = await asyncio.gather(*tasks, return_exceptions=True)
+    print(f"Crawling sources (backfill={do_backfill}, existing_db={len(by_url)})...")
+    raw_articles = await crawler_mod.gather_all_sources(backfill=do_backfill)
 
-    raw_articles: List[Dict[str, Any]] = []
-    for batch in batches:
-        if isinstance(batch, list):
-            raw_articles.extend(batch)
-        else:
-            print(f"[WARN] Source fetch error: {batch}", file=sys.stderr)
-
-    # Deduplicate by URL and classify
-    by_url: Dict[str, Dict[str, Any]] = {}
     for art in raw_articles:
         url = art["url"].strip()
-        if url in by_url:
+        existing = by_url.get(url)
+        # Re-use existing if we already have fuller content
+        if existing and len(existing.get("content_text", "")) >= len(art.get("content_text", "")) and len(existing.get("content_text", "")) > 200:
             continue
+
         cls = classifier_mod.classify_article(
             classifier_mod.ArticleInput(
                 title=art["title"],
@@ -100,15 +114,12 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
         words = max(1, len((art.get("content_text") or art.get("summary") or "").split()))
         reading_mins = max(1, math.ceil(words / 220))
         pub_dt = art["published_at"]
-        if isinstance(pub_dt, datetime):
-            pub_iso = pub_dt.astimezone(timezone.utc).isoformat()
-        else:
-            pub_iso = str(pub_dt)
+        pub_iso = pub_dt.astimezone(timezone.utc).isoformat() if isinstance(pub_dt, datetime) else str(pub_dt)
 
         aid = stable_int_id(url)
         cat = cls.primary_category
         fallback_rel = f"data/fallback-{cat}.svg"
-        img_url = art.get("image_url") or fallback_rel
+        img_url = art.get("image_url") or (existing.get("image_url") if existing else "") or fallback_rel
 
         by_url[url] = {
             "id": aid,
@@ -132,39 +143,41 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
             "content_text": art.get("content_text", ""),
         }
 
-    # Optionally merge previous archive index (keeping fresh crawl priority)
-    if existing_base_url:
-        prev_items = await fetch_existing_archive(f"{existing_base_url.rstrip('/')}/data/articles.json")
-        async with httpx.AsyncClient(follow_redirects=True) as client:
-            for old in prev_items:
-                u = old.get("url")
-                aid = old.get("id")
-                if u and aid and u not in by_url and len(by_url) < max_archive:
-                    try:
-                        r = await client.get(f"{existing_base_url.rstrip('/')}/data/articles/{aid}.json", timeout=6.0)
-                        if r.status_code == 200:
-                            old_full = r.json()
-                            by_url[u] = old_full
-                            continue
-                    except Exception:
-                        pass
-                    by_url[u] = old
+    # Optional merge from live Pages URL if local DB had gaps
+    if existing_base_url and len(by_url) < 50:
+        try:
+            async with httpx.AsyncClient(follow_redirects=True) as client:
+                r = await client.get(f"{existing_base_url.rstrip('/')}/data/articles.json", timeout=10.0)
+                if r.status_code == 200:
+                    for old in r.json():
+                        if isinstance(old, dict) and old.get("url") and old["url"] not in by_url:
+                            by_url[old["url"]] = old
+        except Exception:
+            pass
 
-    sorted_items = sorted(by_url.values(), key=lambda x: x["published_at"], reverse=True)[:max_archive]
+    sorted_items = sorted(by_url.values(), key=lambda x: x.get("published_at", ""), reverse=True)[:max_archive]
 
-    # Write per-article full JSON & compact list index
+    # Compute cross-source references across ALL saved articles
+    xref_map = cross_ref_mod.compute_cross_references(sorted_items, key_field="id", max_refs=6)
+    for item in sorted_items:
+        refs = xref_map.get(item["id"], [])
+        item["cross_refs"] = refs
+        item["cross_ref_count"] = len(refs)
+
+    # Persist the full JSON database
+    save_json_database(db_path, sorted_items)
+
+    # Write static frontend JSON files
     index_items = []
     for item in sorted_items:
         aid = item["id"]
         full_payload = dict(item)
-        # Write full article JSON if we have content (or preserve placeholder if merged)
-        if "content_html" in full_payload or not (articles_dir / f"{aid}.json").exists():
-            full_payload.setdefault("content_html", f"<p>{item.get('summary', '')}</p>")
-            full_payload.setdefault("content_text", item.get("summary", ""))
-            (articles_dir / f"{aid}.json").write_text(
-                json.dumps(full_payload, ensure_ascii=False),
-                encoding="utf-8",
-            )
+        full_payload.setdefault("content_html", f"<p>{item.get('summary', '')}</p>")
+        full_payload.setdefault("content_text", item.get("summary", ""))
+        (articles_dir / f"{aid}.json").write_text(
+            json.dumps(full_payload, ensure_ascii=False),
+            encoding="utf-8",
+        )
 
         compact = {k: v for k, v in item.items() if k not in ("content_html", "content_text")}
         index_items.append(compact)
@@ -174,7 +187,6 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
         encoding="utf-8",
     )
 
-    # Precompute stats (frontend will also dynamically adjust today_count to visitor timezone)
     now_utc = datetime.now(timezone.utc)
     today_prefix = now_utc.strftime("%Y-%m-%d")
     by_category: Dict[str, int] = {}
@@ -182,6 +194,7 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
     by_source_map: Dict[str, int] = {}
     daily_map: Dict[str, Dict[str, int]] = {}
     today_count = 0
+    cross_referenced_count = 0
 
     for item in index_items:
         cat = item.get("primary_category", "software")
@@ -192,6 +205,8 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
         by_category[cat] = by_category.get(cat, 0) + 1
         by_severity[sev] = by_severity.get(sev, 0) + 1
         by_source_map[src] = by_source_map.get(src, 0) + 1
+        if item.get("cross_ref_count", 0) > 0:
+            cross_referenced_count += 1
         if day == today_prefix:
             today_count += 1
         if day:
@@ -201,13 +216,14 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
             bucket["total"] += 1
             bucket[sev] = bucket.get(sev, 0) + 1
 
-    daily_series = [daily_map[k] for k in sorted(daily_map.keys())[-10:]]
+    daily_series = [daily_map[k] for k in sorted(daily_map.keys())[-75:]]
     by_source = [{"name": k, "count": v} for k, v in sorted(by_source_map.items(), key=lambda kv: kv[1], reverse=True)]
 
     stats_payload = {
         "date": today_prefix,
         "today_count": today_count,
         "total_count": len(index_items),
+        "cross_referenced_count": cross_referenced_count,
         "by_category": by_category,
         "by_severity": by_severity,
         "daily_series": daily_series,
@@ -223,15 +239,24 @@ async def build_static_bundle(out_dir: Path, existing_base_url: str = "", max_ar
         json.dumps(stats_payload, ensure_ascii=False),
         encoding="utf-8",
     )
-    print(f"Static bundle generated: {len(index_items)} articles -> {data_dir}")
+    print(f"Static bundle generated: {len(index_items)} articles ({cross_referenced_count} cross-referenced) -> {data_dir}")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--out-dir", default=str(ROOT_DIR / "services" / "frontend" / "public"))
+    parser.add_argument("--db-path", default=str(ROOT_DIR / "database" / "news_db.json"))
     parser.add_argument("--existing-url", default="")
+    parser.add_argument("--backfill", action="store_true")
     args = parser.parse_args()
-    asyncio.run(build_static_bundle(Path(args.out_dir), existing_base_url=args.existing_url))
+    asyncio.run(
+        build_static_bundle(
+            Path(args.out_dir),
+            Path(args.db_path),
+            existing_base_url=args.existing_url,
+            force_backfill=args.backfill,
+        )
+    )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 import React from "react";
-import { RefreshCw, Search, Shield, Calendar, LayoutGrid, List } from "lucide-react";
+import { RefreshCw, Search, Shield, Calendar, LayoutGrid, List, GitCompareArrows } from "lucide-react";
 
 export default function Header({
   activePage,
@@ -9,6 +9,8 @@ export default function Header({
   onSearchChange,
   todayOnly,
   onToggleTodayOnly,
+  crossOnly,
+  onToggleCrossOnly,
   selectedSource,
   onSourceChange,
   isCrawling,
@@ -16,6 +18,7 @@ export default function Header({
 }) {
   const todayCount = stats?.today_count ?? 0;
   const totalCount = stats?.total_count ?? 0;
+  const crossCount = stats?.cross_referenced_count ?? 0;
   const sources = stats?.by_source ?? [];
 
   return (
@@ -135,6 +138,21 @@ export default function Header({
             >
               <Calendar className="h-4 w-4" />
               Só Hoje
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleCrossOnly}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition ${
+                crossOnly
+                  ? "border-cyan-500/50 bg-cyan-500/15 text-cyan-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+              }`}
+              title="Mostrar apenas notícias confirmadas por múltiplas fontes"
+            >
+              <GitCompareArrows className="h-4 w-4" />
+              <span>Cross-Info</span>
+              <span className="font-mono text-xs opacity-75">{crossCount}</span>
             </button>
 
             <button

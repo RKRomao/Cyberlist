@@ -1,11 +1,12 @@
 import asyncio
 import hashlib
 import html
+import json
 import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from urllib.parse import urljoin
 
@@ -16,7 +17,9 @@ import redis.asyncio as aioredis
 import trafilatura
 from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
-from fastapi import BackgroundTasks, FastAPI
+from fastapi import BackgroundTasks, FastAPI, Query
+
+from cross_ref import compute_cross_references
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [CRAWLER] %(levelname)s: %(message)s")
 logger = logging.getLogger("crawler")
@@ -25,7 +28,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://cybernews:cybernews@postg
 REDIS_URL = os.getenv("REDIS_URL", "redis://redis:6379/0")
 CLASSIFIER_URL = os.getenv("CLASSIFIER_URL", "http://classifier:8001")
 CRAWL_INTERVAL_SECONDS = int(os.getenv("CRAWL_INTERVAL_SECONDS", "900"))
-MAX_ITEMS_PER_SOURCE = int(os.getenv("MAX_ITEMS_PER_SOURCE", "20"))
+MAX_ITEMS_PER_SOURCE = int(os.getenv("MAX_ITEMS_PER_SOURCE", "25"))
+BACKFILL_SINCE = os.getenv("BACKFILL_SINCE", "2026-10-01T00:00:00Z")
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -71,13 +75,19 @@ CREATE TABLE IF NOT EXISTS articles (
     secondary_categories TEXT[] NOT NULL DEFAULT '{}',
     severity VARCHAR(20) NOT NULL DEFAULT 'INFO',
     cve_ids TEXT[] NOT NULL DEFAULT '{}',
+    cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    cross_ref_count INTEGER NOT NULL DEFAULT 0,
     published_at TIMESTAMPTZ NOT NULL,
     crawled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_ref_count INTEGER NOT NULL DEFAULT 0;
+
 CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles (published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_articles_primary_category ON articles (primary_category);
 CREATE INDEX IF NOT EXISTS idx_articles_source_name ON articles (source_name);
+CREATE INDEX IF NOT EXISTS idx_articles_cross_ref_count ON articles (cross_ref_count DESC);
 
 CREATE TABLE IF NOT EXISTS crawl_runs (
     id SERIAL PRIMARY KEY,
@@ -108,14 +118,13 @@ def parse_dt(raw: Optional[str]) -> datetime:
 
 
 def sanitize_html(raw_html: str, base_url: str = "") -> str:
-    if not raw_html:
-        return ""
+    if not raw_html or "<" not in raw_html:
+        return f"<p>{html.escape(raw_html or '')}</p>" if raw_html else ""
     soup = BeautifulSoup(raw_html, "lxml")
 
     for bad in soup(["script", "style", "iframe", "noscript", "form", "button", "aside", "svg"]):
         bad.decompose()
 
-    # Remove common promotional/related-post noise
     for div in soup.find_all(class_=re.compile(r"(related|share|social|newsletter|ad-|promo|author-box|yarpp)", re.I)):
         div.decompose()
 
@@ -143,7 +152,6 @@ def sanitize_html(raw_html: str, base_url: str = "") -> str:
                 tag.decompose()
 
     cleaned = str(soup)
-    # Strip wrapper <html><body> added by lxml parser
     cleaned = re.sub(r"^<html><body>|</body></html>$", "", cleaned).strip()
     return cleaned
 
@@ -151,6 +159,8 @@ def sanitize_html(raw_html: str, base_url: str = "") -> str:
 def html_to_text(raw_html: str) -> str:
     if not raw_html:
         return ""
+    if "<" not in raw_html:
+        return re.sub(r"\s+", " ", raw_html).strip()
     soup = BeautifulSoup(raw_html, "lxml")
     text = soup.get_text(" ", strip=True)
     return re.sub(r"\s+", " ", text).strip()
@@ -165,7 +175,7 @@ def make_summary(text: str, max_len: int = 240) -> str:
 
 
 def extract_image_from_html(raw_html: str, base_url: str) -> str:
-    if not raw_html:
+    if not raw_html or "<" not in raw_html:
         return ""
     soup = BeautifulSoup(raw_html, "lxml")
     for prop in ["og:image", "twitter:image", "twitter:image:src"]:
@@ -175,7 +185,6 @@ def extract_image_from_html(raw_html: str, base_url: str) -> str:
             if cand.startswith("http") and "logo" not in cand.lower() and "favicon" not in cand.lower():
                 return cand
 
-    # Look for first substantial image inside article or main
     container = soup.find("article") or soup.find("main") or soup
     for img in container.find_all("img"):
         src = img.get("data-src") or img.get("data-lazy-src") or img.get("src") or ""
@@ -193,13 +202,12 @@ def extract_full_article(page_html: str, url: str) -> Dict[str, str]:
     soup = BeautifulSoup(page_html, "lxml")
     image_url = extract_image_from_html(page_html, url)
 
-    # Site-specific high-precision selectors first
     selectors = [
-        "div.articlebody",          # The Hacker News
-        "div.td-post-content",      # Cyber Security News (tagDiv)
-        "div.entry-content",        # WordPress / Krebs / SecurityWeek
+        "div.articlebody",
+        "div.td-post-content",
+        "div.entry-content",
         "div.article-content",
-        "div.ArticleBase-Body",     # Dark Reading
+        "div.ArticleBase-Body",
         "article",
         "main",
     ]
@@ -256,41 +264,55 @@ async def classify_article(client: httpx.AsyncClient, article: Dict[str, Any]) -
     }
 
 
-async def fetch_cybersecuritynews_wp(client: httpx.AsyncClient) -> List[Dict[str, Any]]:
-    """Primary source: https://cybersecuritynews.com via WP REST API with RSS fallback."""
+async def fetch_wp_json_since(
+    client: httpx.AsyncClient,
+    base_api_url: str,
+    source_name: str,
+    source_domain: str,
+    since_iso: str,
+    headers: Dict[str, str],
+    max_pages: int = 1,
+    per_page: int = 25,
+) -> List[Dict[str, Any]]:
     articles: List[Dict[str, Any]] = []
-    wp_url = f"https://cybersecuritynews.com/wp-json/wp/v2/posts?per_page={MAX_ITEMS_PER_SOURCE}&_embed=1"
-    try:
-        resp = await client.get(wp_url, headers=SIMPLE_HEADERS, timeout=15.0)
-        if resp.status_code == 200:
+    for page in range(1, max_pages + 1):
+        url = f"{base_api_url}?after={since_iso}&per_page={per_page}&page={page}&_embed=1"
+        try:
+            resp = await client.get(url, headers=headers, timeout=20.0)
+            if resp.status_code == 400:
+                break
+            if resp.status_code != 200:
+                logger.warning("WP-JSON %s page %d HTTP %s", source_name, page, resp.status_code)
+                break
             posts = resp.json()
+            if not posts or not isinstance(posts, list):
+                break
             for post in posts:
-                link = post.get("link", "").strip()
-                title = html.unescape(html_to_text(post.get("title", {}).get("rendered", "")))
+                link = (post.get("link") or "").strip()
+                title = html.unescape(html_to_text((post.get("title") or {}).get("rendered", "")))
                 if not link or not title:
                     continue
-                raw_content = post.get("content", {}).get("rendered", "")
+                raw_content = (post.get("content") or {}).get("rendered", "")
                 content_html = sanitize_html(raw_content, link)
                 content_text = html_to_text(content_html)
-                excerpt_text = html_to_text(post.get("excerpt", {}).get("rendered", ""))
+                excerpt_text = html_to_text((post.get("excerpt") or {}).get("rendered", ""))
                 summary = make_summary(excerpt_text or content_text)
 
                 image_url = ""
-                embedded = post.get("_embedded", {})
+                embedded = post.get("_embedded", {}) or {}
                 media = embedded.get("wp:featuredmedia", [])
-                if media and isinstance(media, list):
+                if media and isinstance(media, list) and isinstance(media[0], dict):
                     image_url = media[0].get("source_url", "") or ""
                 if not image_url:
                     image_url = extract_image_from_html(raw_content, link)
 
-                author = ""
+                author = source_name
                 authors = embedded.get("author", [])
-                if authors and isinstance(authors, list):
-                    author = authors[0].get("name", "")
+                if authors and isinstance(authors, list) and isinstance(authors[0], dict):
+                    author = authors[0].get("name", "") or source_name
 
-                terms = embedded.get("wp:term", [])
                 source_cats = []
-                for group in terms:
+                for group in embedded.get("wp:term", []) or []:
                     if isinstance(group, list):
                         for t in group:
                             if isinstance(t, dict) and t.get("name"):
@@ -303,27 +325,101 @@ async def fetch_cybersecuritynews_wp(client: httpx.AsyncClient) -> List[Dict[str
                     "content_html": content_html,
                     "content_text": content_text,
                     "image_url": image_url,
-                    "source_name": "Cyber Security News",
-                    "source_domain": "cybersecuritynews.com",
-                    "author": author or "Cyber Security News",
+                    "source_name": source_name,
+                    "source_domain": source_domain,
+                    "author": author[:170],
                     "published_at": parse_dt(post.get("date_gmt") or post.get("date")),
                     "source_categories": source_cats,
                 })
-            if articles:
-                logger.info("Fetched %d articles from cybersecuritynews.com WP-JSON", len(articles))
-                return articles
-    except Exception as exc:
-        logger.warning("WP-JSON fetch failed for cybersecuritynews.com: %s", exc)
+            if len(posts) < per_page:
+                break
+        except Exception as exc:
+            logger.warning("WP-JSON fetch error %s page %d: %s", source_name, page, exc)
+            break
+    logger.info("Fetched %d articles from %s (WP-JSON)", len(articles), source_name)
+    return articles
 
-    # Fallback to RSS feed
-    return await fetch_rss_source(
-        client,
-        source_name="Cyber Security News",
-        source_domain="cybersecuritynews.com",
-        feed_url="https://cybersecuritynews.com/feed/",
-        headers=SIMPLE_HEADERS,
-        scrape_full=True,
-    )
+
+async def fetch_thn_since(
+    client: httpx.AsyncClient,
+    since_iso: str,
+    backfill: bool = False,
+) -> List[Dict[str, Any]]:
+    max_pages = 3 if backfill else 1
+    page_size = 150 if backfill else MAX_ITEMS_PER_SOURCE
+    scrape_limit = 90 if backfill else MAX_ITEMS_PER_SOURCE
+    all_entries: List[Any] = []
+
+    for p in range(max_pages):
+        start_idx = 1 + p * page_size
+        feed_url = (
+            f"https://thehackernews.com/feeds/posts/default"
+            f"?published-min={since_iso}&max-results={page_size}&start-index={start_idx}"
+        )
+        try:
+            resp = await client.get(feed_url, headers=BROWSER_HEADERS, timeout=20.0)
+            if resp.status_code != 200:
+                break
+            parsed = feedparser.parse(resp.text)
+            entries = parsed.entries or []
+            all_entries.extend(entries)
+            if len(entries) < page_size:
+                break
+        except Exception as exc:
+            logger.warning("THN atom fetch failed: %s", exc)
+            break
+
+    sem = asyncio.Semaphore(10)
+
+    async def process(idx: int, entry: Any) -> Optional[Dict[str, Any]]:
+        link = (entry.get("link") or "").strip()
+        title = html.unescape(html_to_text(entry.get("title") or ""))
+        if not link or not title:
+            return None
+
+        desc = entry.get("summary") or ""
+        image_url = ""
+        for mt in entry.get("media_thumbnail", []) or []:
+            if mt.get("url"):
+                # Upgrade Blogger s72-c thumbnail to full resolution s1600
+                image_url = re.sub(r"/s\d+(-c)?/", "/s1600/", mt["url"])
+                break
+
+        content_html = sanitize_html(desc, link)
+        content_text = html_to_text(content_html)
+
+        if idx < scrape_limit:
+            async with sem:
+                try:
+                    art_resp = await client.get(link, headers=BROWSER_HEADERS, timeout=10.0)
+                    if art_resp.status_code == 200 and len(art_resp.text) > 1000:
+                        extracted = extract_full_article(art_resp.text, link)
+                        if len(extracted["content_text"]) > len(content_text):
+                            content_html = extracted["content_html"]
+                            content_text = extracted["content_text"]
+                        if extracted["image_url"]:
+                            image_url = extracted["image_url"]
+                except Exception:
+                    pass
+
+        return {
+            "url": link,
+            "title": title,
+            "summary": make_summary(html_to_text(desc) or content_text),
+            "content_html": content_html,
+            "content_text": content_text,
+            "image_url": image_url,
+            "source_name": "The Hacker News",
+            "source_domain": "thehackernews.com",
+            "author": (entry.get("author") or "The Hacker News")[:170],
+            "published_at": parse_dt(entry.get("published") or entry.get("updated")),
+            "source_categories": [t.get("term", "") for t in (entry.get("tags") or []) if t.get("term")],
+        }
+
+    results = await asyncio.gather(*(process(i, e) for i, e in enumerate(all_entries)))
+    items = [r for r in results if r is not None]
+    logger.info("Fetched %d articles from The Hacker News", len(items))
+    return items
 
 
 async def fetch_rss_source(
@@ -333,6 +429,8 @@ async def fetch_rss_source(
     feed_url: str,
     headers: Optional[Dict[str, str]] = None,
     scrape_full: bool = True,
+    max_items: int = 50,
+    since_dt: Optional[datetime] = None,
 ) -> List[Dict[str, Any]]:
     req_headers = headers or BROWSER_HEADERS
     try:
@@ -345,12 +443,16 @@ async def fetch_rss_source(
         logger.warning("Failed fetching RSS %s: %s", feed_url, exc)
         return []
 
-    sem = asyncio.Semaphore(4)
+    sem = asyncio.Semaphore(6)
 
     async def process_entry(entry: Any) -> Optional[Dict[str, Any]]:
         link = (entry.get("link") or "").strip()
         title = html.unescape(html_to_text(entry.get("title") or ""))
         if not link or not title:
+            return None
+
+        pub_dt = parse_dt(entry.get("published") or entry.get("updated") or "")
+        if since_dt and pub_dt < since_dt:
             return None
 
         raw_content = ""
@@ -359,7 +461,6 @@ async def fetch_rss_source(
         desc = entry.get("summary") or entry.get("description") or ""
 
         image_url = ""
-        # Check media:content / media:thumbnail / enclosures
         for mc in entry.get("media_content", []) or []:
             if mc.get("url"):
                 image_url = mc["url"]
@@ -381,11 +482,10 @@ async def fetch_rss_source(
         if not image_url:
             image_url = extract_image_from_html(raw_content or desc, link)
 
-        # If RSS only contains a short snippet, crawl the full article page
         if scrape_full and (len(content_text) < 700 or not image_url):
             async with sem:
                 try:
-                    art_resp = await client.get(link, headers=BROWSER_HEADERS, timeout=12.0, follow_redirects=True)
+                    art_resp = await client.get(link, headers=BROWSER_HEADERS, timeout=10.0, follow_redirects=True)
                     if art_resp.status_code == 200 and len(art_resp.text) > 1000:
                         extracted = extract_full_article(art_resp.text, link)
                         if len(extracted["content_text"]) > len(content_text):
@@ -399,43 +499,224 @@ async def fetch_rss_source(
         if not content_html and content_text:
             content_html = f"<p>{html.escape(content_text)}</p>"
 
-        summary = make_summary(html_to_text(desc) or content_text)
-        author = entry.get("author") or source_name
-        pub_raw = entry.get("published") or entry.get("updated") or ""
-        source_cats = [t.get("term", "") for t in (entry.get("tags") or []) if t.get("term")]
-
         return {
             "url": link,
             "title": title,
-            "summary": summary,
+            "summary": make_summary(html_to_text(desc) or content_text),
             "content_html": content_html,
             "content_text": content_text,
             "image_url": image_url,
             "source_name": source_name,
             "source_domain": source_domain,
-            "author": author[:170],
-            "published_at": parse_dt(pub_raw),
-            "source_categories": source_cats,
+            "author": (entry.get("author") or source_name)[:170],
+            "published_at": pub_dt,
+            "source_categories": [t.get("term", "") for t in (entry.get("tags") or []) if t.get("term")],
         }
 
-    entries = (parsed.entries or [])[:MAX_ITEMS_PER_SOURCE]
+    entries = (parsed.entries or [])[:max_items]
     results = await asyncio.gather(*(process_entry(e) for e in entries))
     items = [r for r in results if r is not None]
-    logger.info("Fetched %d articles from %s", len(items), source_name)
+    logger.info("Fetched %d articles from %s (%s)", len(items), source_name, feed_url)
     return items
 
 
+async def fetch_cisa_kev_since(client: httpx.AsyncClient, since_date_prefix: str) -> List[Dict[str, Any]]:
+    url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    items: List[Dict[str, Any]] = []
+    try:
+        resp = await client.get(url, headers=BROWSER_HEADERS, timeout=20.0)
+        if resp.status_code != 200:
+            return []
+        data = resp.json()
+        for v in data.get("vulnerabilities", []):
+            date_added = v.get("dateAdded", "")
+            if date_added < since_date_prefix:
+                continue
+            cve = v.get("cveID", "")
+            vendor = v.get("vendorProject", "")
+            product = v.get("product", "")
+            vuln_name = v.get("vulnerabilityName", "")
+            short_desc = v.get("shortDescription", "")
+            action = v.get("requiredAction", "")
+            due = v.get("dueDate", "")
+            notes = v.get("notes", "")
+            art_url = f"https://nvd.nist.gov/vuln/detail/{cve}"
+            title = f"CISA KEV {cve}: {vendor} {product} — {vuln_name}"
+            body_html = (
+                f"<p><strong>Vulnerabilidade Ativamente Explorada (Catálogo CISA KEV)</strong></p>"
+                f"<p>{html.escape(short_desc)}</p>"
+                f"<h3>Detalhes Técnicos</h3>"
+                f"<ul>"
+                f"<li><strong>CVE:</strong> {html.escape(cve)}</li>"
+                f"<li><strong>Fornecedor / Produto:</strong> {html.escape(vendor)} {html.escape(product)}</li>"
+                f"<li><strong>Adicionado ao KEV:</strong> {html.escape(date_added)}</li>"
+                f"<li><strong>Prazo de Remediação (BOD 22-01):</strong> {html.escape(due)}</li>"
+                f"</ul>"
+                f"<h3>Ação Obrigatória</h3><p>{html.escape(action)}</p>"
+            )
+            if notes:
+                body_html += f"<h3>Referências</h3><p>{html.escape(notes)}</p>"
+
+            items.append({
+                "url": art_url,
+                "title": title,
+                "summary": make_summary(short_desc or vuln_name),
+                "content_html": body_html,
+                "content_text": html_to_text(body_html),
+                "image_url": "",
+                "source_name": "CISA KEV",
+                "source_domain": "cisa.gov",
+                "author": "CISA",
+                "published_at": parse_dt(f"{date_added}T12:00:00Z"),
+                "source_categories": ["KEV", vendor, product],
+            })
+    except Exception as exc:
+        logger.warning("CISA KEV fetch failed: %s", exc)
+    logger.info("Fetched %d vulnerabilities from CISA KEV", len(items))
+    return items
+
+
+async def gather_all_sources(backfill: bool = False) -> List[Dict[str, Any]]:
+    since_dt = parse_dt(BACKFILL_SINCE)
+    since_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    since_date_prefix = since_dt.strftime("%Y-%m-%d")
+    inc_since_iso = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    async with httpx.AsyncClient(follow_redirects=True) as client:
+        tasks = [
+            # Primary: Cyber Security News
+            fetch_wp_json_since(
+                client,
+                "https://cybersecuritynews.com/wp-json/wp/v2/posts",
+                "Cyber Security News",
+                "cybersecuritynews.com",
+                since_iso if backfill else inc_since_iso,
+                SIMPLE_HEADERS,
+                max_pages=14 if backfill else 1,
+                per_page=100 if backfill else MAX_ITEMS_PER_SOURCE,
+            ),
+            # SecurityWeek
+            fetch_wp_json_since(
+                client,
+                "https://www.securityweek.com/wp-json/wp/v2/posts",
+                "SecurityWeek",
+                "securityweek.com",
+                since_iso if backfill else inc_since_iso,
+                BROWSER_HEADERS,
+                max_pages=4 if backfill else 1,
+                per_page=50 if backfill else MAX_ITEMS_PER_SOURCE,
+            ),
+            # Schneier on Security
+            fetch_wp_json_since(
+                client,
+                "https://www.schneier.com/wp-json/wp/v2/posts",
+                "Schneier on Security",
+                "schneier.com",
+                since_iso if backfill else inc_since_iso,
+                BROWSER_HEADERS,
+                max_pages=2 if backfill else 1,
+                per_page=50 if backfill else 15,
+            ),
+            # The Hacker News
+            fetch_thn_since(
+                client,
+                since_iso if backfill else inc_since_iso,
+                backfill=backfill,
+            ),
+            # Dark Reading (main + section feeds on backfill)
+            fetch_rss_source(
+                client, "Dark Reading", "darkreading.com",
+                "https://www.darkreading.com/rss.xml", BROWSER_HEADERS, True, 50, since_dt,
+            ),
+            # CISA Advisories + KEV
+            fetch_rss_source(
+                client, "CISA Advisories", "cisa.gov",
+                "https://www.cisa.gov/cybersecurity-advisories/all.xml", BROWSER_HEADERS, False, 40, since_dt,
+            ),
+            fetch_cisa_kev_since(client, since_date_prefix if backfill else (datetime.now(timezone.utc) - timedelta(days=14)).strftime("%Y-%m-%d")),
+        ]
+
+        # Krebs monthly feeds since Oct 2026
+        if backfill:
+            now_utc = datetime.now(timezone.utc)
+            cur = datetime(since_dt.year, since_dt.month, 1, tzinfo=timezone.utc)
+            while cur <= now_utc:
+                ym = cur.strftime("%Y/%m")
+                tasks.append(
+                    fetch_rss_source(
+                        client, "Krebs on Security", "krebsonsecurity.com",
+                        f"https://krebsonsecurity.com/{ym}/feed/", BROWSER_HEADERS, False, 30, since_dt,
+                    )
+                )
+                next_month = cur.month + 1
+                next_year = cur.year + (1 if next_month > 12 else 0)
+                next_month = 1 if next_month > 12 else next_month
+                cur = datetime(next_year, next_month, 1, tzinfo=timezone.utc)
+
+            for dr_feed in [
+                "https://www.darkreading.com/vulnerabilities-threats/rss.xml",
+                "https://www.darkreading.com/cyberattacks-data-breaches/rss.xml",
+                "https://www.darkreading.com/cloud-security/rss.xml",
+            ]:
+                tasks.append(
+                    fetch_rss_source(
+                        client, "Dark Reading", "darkreading.com",
+                        dr_feed, BROWSER_HEADERS, True, 40, since_dt,
+                    )
+                )
+        else:
+            tasks.append(
+                fetch_rss_source(
+                    client, "Krebs on Security", "krebsonsecurity.com",
+                    "https://krebsonsecurity.com/feed/", BROWSER_HEADERS, False, 15, since_dt,
+                )
+            )
+
+        batches = await asyncio.gather(*tasks, return_exceptions=True)
+
+    dedup: Dict[str, Dict[str, Any]] = {}
+    for batch in batches:
+        if isinstance(batch, list):
+            for item in batch:
+                u = item["url"].strip()
+                if u not in dedup or len(item.get("content_text", "")) > len(dedup[u].get("content_text", "")):
+                    dedup[u] = item
+        else:
+            logger.error("Source crawl error: %s", batch)
+    return list(dedup.values())
+
+
+# Compatibility list for external callers
 RSS_SOURCES = [
-    ("The Hacker News", "thehackernews.com", "https://feeds.feedburner.com/TheHackersNews", BROWSER_HEADERS, True),
-    ("Krebs on Security", "krebsonsecurity.com", "https://krebsonsecurity.com/feed/", BROWSER_HEADERS, False),
     ("Dark Reading", "darkreading.com", "https://www.darkreading.com/rss.xml", BROWSER_HEADERS, True),
-    ("SecurityWeek", "securityweek.com", "https://www.securityweek.com/feed/", BROWSER_HEADERS, True),
-    ("Schneier on Security", "schneier.com", "https://www.schneier.com/feed/atom/", BROWSER_HEADERS, False),
     ("CISA Advisories", "cisa.gov", "https://www.cisa.gov/cybersecurity-advisories/all.xml", BROWSER_HEADERS, False),
 ]
 
 
-async def run_crawl_cycle() -> Dict[str, Any]:
+async def refresh_cross_references():
+    assert pool is not None
+    rows = await pool.fetch(
+        """
+        SELECT id, url, title, source_name, source_domain, published_at, severity, cve_ids
+        FROM articles
+        ORDER BY published_at DESC
+        """
+    )
+    items = [dict(r) for r in rows]
+    xref_map = compute_cross_references(items, key_field="id", max_refs=6)
+    async with pool.acquire() as conn:
+        for aid, refs in xref_map.items():
+            await conn.execute(
+                "UPDATE articles SET cross_refs = $2::jsonb, cross_ref_count = $3 WHERE id = $1",
+                aid,
+                json.dumps(refs),
+                len(refs),
+            )
+    corroborated = sum(1 for refs in xref_map.values() if refs)
+    logger.info("Cross-references updated: %d/%d articles linked across sources", corroborated, len(items))
+
+
+async def run_crawl_cycle(force_backfill: bool = False) -> Dict[str, Any]:
     if crawl_lock.locked():
         return {"status": "already_running"}
 
@@ -450,23 +731,18 @@ async def run_crawl_cycle() -> Dict[str, Any]:
         upserted_count = 0
 
         try:
-            async with httpx.AsyncClient(follow_redirects=True) as client:
-                tasks = [fetch_cybersecuritynews_wp(client)]
-                for name, domain, feed_url, hdrs, scrape_full in RSS_SOURCES:
-                    tasks.append(fetch_rss_source(client, name, domain, feed_url, hdrs, scrape_full))
+            existing_count = await pool.fetchval("SELECT COUNT(*) FROM articles")
+            oldest_dt = await pool.fetchval("SELECT MIN(published_at) FROM articles")
+            target_since = parse_dt(BACKFILL_SINCE)
+            do_backfill = force_backfill or existing_count < 250 or (oldest_dt and oldest_dt > target_since + timedelta(days=5))
 
-                source_batches = await asyncio.gather(*tasks, return_exceptions=True)
-                all_articles: List[Dict[str, Any]] = []
-                for batch in source_batches:
-                    if isinstance(batch, list):
-                        all_articles.extend(batch)
-                    else:
-                        logger.error("Source crawl error: %s", batch)
+            logger.info("Starting crawl cycle (backfill=%s, existing=%d)", do_backfill, existing_count)
+            all_articles = await gather_all_sources(backfill=do_backfill)
+            fetched_count = len(all_articles)
 
-                fetched_count = len(all_articles)
-                if all_articles:
-                    # Classify articles concurrently
-                    sem = asyncio.Semaphore(10)
+            if all_articles:
+                async with httpx.AsyncClient(follow_redirects=True) as client:
+                    sem = asyncio.Semaphore(20)
 
                     async def classify_with_sem(art: Dict[str, Any]):
                         async with sem:
@@ -475,44 +751,46 @@ async def run_crawl_cycle() -> Dict[str, Any]:
 
                     classified = await asyncio.gather(*(classify_with_sem(a) for a in all_articles))
 
-                    async with pool.acquire() as conn:
-                        for art, cls in classified:
-                            uhash = url_hash(art["url"])
-                            await conn.execute(
-                                """
-                                INSERT INTO articles (
-                                    url_hash, url, title, summary, content_html, content_text,
-                                    image_url, source_name, source_domain, author,
-                                    primary_category, secondary_categories, severity, cve_ids, published_at
-                                )
-                                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
-                                ON CONFLICT (url_hash) DO UPDATE SET
-                                    summary = CASE WHEN LENGTH(EXCLUDED.summary) > LENGTH(articles.summary) THEN EXCLUDED.summary ELSE articles.summary END,
-                                    content_html = CASE WHEN LENGTH(EXCLUDED.content_html) > LENGTH(articles.content_html) THEN EXCLUDED.content_html ELSE articles.content_html END,
-                                    content_text = CASE WHEN LENGTH(EXCLUDED.content_text) > LENGTH(articles.content_text) THEN EXCLUDED.content_text ELSE articles.content_text END,
-                                    image_url = CASE WHEN articles.image_url = '' AND EXCLUDED.image_url <> '' THEN EXCLUDED.image_url ELSE articles.image_url END,
-                                    primary_category = EXCLUDED.primary_category,
-                                    secondary_categories = EXCLUDED.secondary_categories,
-                                    severity = EXCLUDED.severity,
-                                    cve_ids = EXCLUDED.cve_ids
-                                """,
-                                uhash,
-                                art["url"],
-                                art["title"],
-                                art["summary"],
-                                art["content_html"],
-                                art["content_text"],
-                                art["image_url"],
-                                art["source_name"],
-                                art["source_domain"],
-                                art["author"],
-                                cls["primary_category"],
-                                cls.get("secondary_categories", []),
-                                cls.get("severity", "INFO"),
-                                cls.get("cve_ids", []),
-                                art["published_at"],
+                async with pool.acquire() as conn:
+                    for art, cls in classified:
+                        uhash = url_hash(art["url"])
+                        await conn.execute(
+                            """
+                            INSERT INTO articles (
+                                url_hash, url, title, summary, content_html, content_text,
+                                image_url, source_name, source_domain, author,
+                                primary_category, secondary_categories, severity, cve_ids, published_at
                             )
-                            upserted_count += 1
+                            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                            ON CONFLICT (url_hash) DO UPDATE SET
+                                summary = CASE WHEN LENGTH(EXCLUDED.summary) > LENGTH(articles.summary) THEN EXCLUDED.summary ELSE articles.summary END,
+                                content_html = CASE WHEN LENGTH(EXCLUDED.content_html) > LENGTH(articles.content_html) THEN EXCLUDED.content_html ELSE articles.content_html END,
+                                content_text = CASE WHEN LENGTH(EXCLUDED.content_text) > LENGTH(articles.content_text) THEN EXCLUDED.content_text ELSE articles.content_text END,
+                                image_url = CASE WHEN articles.image_url = '' AND EXCLUDED.image_url <> '' THEN EXCLUDED.image_url ELSE articles.image_url END,
+                                primary_category = EXCLUDED.primary_category,
+                                secondary_categories = EXCLUDED.secondary_categories,
+                                severity = EXCLUDED.severity,
+                                cve_ids = EXCLUDED.cve_ids
+                            """,
+                            uhash,
+                            art["url"],
+                            art["title"],
+                            art["summary"],
+                            art["content_html"],
+                            art["content_text"],
+                            art["image_url"],
+                            art["source_name"],
+                            art["source_domain"],
+                            art["author"],
+                            cls["primary_category"],
+                            cls.get("secondary_categories", []),
+                            cls.get("severity", "INFO"),
+                            cls.get("cve_ids", []),
+                            art["published_at"],
+                        )
+                        upserted_count += 1
+
+            await refresh_cross_references()
 
             if redis_client:
                 try:
@@ -592,7 +870,7 @@ async def lifespan(app: FastAPI):
         await pool.close()
 
 
-app = FastAPI(title="CyberNews Crawler Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="CyberNews Crawler Service", version="2.0.0", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -606,8 +884,8 @@ async def status():
 
 
 @app.post("/crawl")
-async def trigger_crawl(background_tasks: BackgroundTasks):
+async def trigger_crawl(background_tasks: BackgroundTasks, backfill: bool = Query(False)):
     if crawl_state["is_running"]:
         return {"accepted": False, "message": "Crawl already in progress", "state": crawl_state}
-    background_tasks.add_task(run_crawl_cycle)
-    return {"accepted": True, "message": "Crawl started"}
+    background_tasks.add_task(run_crawl_cycle, backfill)
+    return {"accepted": True, "message": "Crawl started", "backfill": backfill}

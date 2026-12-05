@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { Clock, ArrowUpRight } from "lucide-react";
+import { Clock, ArrowUpRight, GitCompareArrows } from "lucide-react";
 import { CATEGORY_MAP, SEVERITY_STYLES, formatRelativeOrDate } from "../utils/categories";
 import { getFallbackImageUrl, resolveArticleImageUrl } from "../utils/api";
 
@@ -47,6 +47,12 @@ export default function NewsCard({ article, onOpen }) {
               className={`rounded-md border px-2 py-1 font-mono text-[10px] font-semibold backdrop-blur-sm ${sevStyle}`}
             >
               {article.severity}
+            </span>
+          )}
+          {(article.cross_ref_count || 0) > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-black/80 px-2 py-1 font-mono text-[10px] font-semibold text-cyan-300 backdrop-blur-sm">
+              <GitCompareArrows className="h-3 w-3" />
+              +{article.cross_ref_count} {article.cross_ref_count === 1 ? "fonte" : "fontes"}
             </span>
           )}
         </div>

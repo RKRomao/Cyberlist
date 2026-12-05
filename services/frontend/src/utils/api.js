@@ -61,6 +61,7 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
   const bySourceMap = {};
   const dailyMap = {};
   let todayCount = 0;
+  let crossReferencedCount = 0;
 
   for (const item of items) {
     const cat = item.primary_category || "software";
@@ -71,6 +72,7 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
     byCategory[cat] = (byCategory[cat] || 0) + 1;
     bySeverity[sev] = (bySeverity[sev] || 0) + 1;
     bySourceMap[src] = (bySourceMap[src] || 0) + 1;
+    if ((item.cross_ref_count || 0) > 0) crossReferencedCount += 1;
     if (dayKey === todayKey) todayCount += 1;
     if (dayKey) {
       if (!dailyMap[dayKey]) {
@@ -90,7 +92,7 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
 
   const dailySeries = Object.keys(dailyMap)
     .sort()
-    .slice(-10)
+    .slice(-75)
     .map((k) => dailyMap[k]);
 
   const bySource = Object.entries(bySourceMap)
@@ -101,6 +103,7 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
     date: todayKey,
     today_count: todayCount,
     total_count: items.length,
+    cross_referenced_count: crossReferencedCount,
     by_category: byCategory,
     by_severity: bySeverity,
     daily_series: dailySeries,
@@ -119,6 +122,7 @@ export async function fetchArticlesList({
   offset,
   tzOffset,
   todayOnly,
+  crossOnly,
   category,
   source,
   severity,
@@ -130,6 +134,7 @@ export async function fetchArticlesList({
       offset: String(offset),
       tz_offset_minutes: String(tzOffset),
       today_only: String(todayOnly),
+      cross_only: String(Boolean(crossOnly)),
     });
     if (category && category !== "all") params.set("category", category);
     if (source && source !== "all") params.set("source", source);
@@ -156,6 +161,9 @@ export async function fetchArticlesList({
       return false;
     }
     if (severity && severity !== "all" && item.severity !== severity) {
+      return false;
+    }
+    if (crossOnly && (item.cross_ref_count || 0) === 0) {
       return false;
     }
     if (todayOnly && getLocalDayKey(item.published_at) !== todayKey) {

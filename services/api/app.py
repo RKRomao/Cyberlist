@@ -51,9 +51,13 @@ CREATE TABLE IF NOT EXISTS articles (
     secondary_categories TEXT[] NOT NULL DEFAULT '{}',
     severity VARCHAR(20) NOT NULL DEFAULT 'INFO',
     cve_ids TEXT[] NOT NULL DEFAULT '{}',
+    cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
+    cross_ref_count INTEGER NOT NULL DEFAULT 0,
     published_at TIMESTAMPTZ NOT NULL,
     crawled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_ref_count INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE IF NOT EXISTS crawl_runs (
     id SERIAL PRIMARY KEY,
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -155,6 +159,17 @@ def serialize_article_row(row: asyncpg.Record, include_body: bool = False) -> Di
     words = max(1, len((row["content_text"] or row["summary"] or "").split()))
     reading_mins = max(1, math.ceil(words / 220))
     cat = row["primary_category"]
+    raw_xref = row["cross_refs"] if "cross_refs" in row else []
+    if isinstance(raw_xref, str):
+        try:
+            cross_refs = json.loads(raw_xref)
+        except Exception:
+            cross_refs = []
+    elif isinstance(raw_xref, list):
+        cross_refs = raw_xref
+    else:
+        cross_refs = []
+
     data = {
         "id": row["id"],
         "url": row["url"],
@@ -169,6 +184,8 @@ def serialize_article_row(row: asyncpg.Record, include_body: bool = False) -> Di
         "secondary_categories": list(row["secondary_categories"] or []),
         "severity": row["severity"],
         "cve_ids": list(row["cve_ids"] or []),
+        "cross_refs": cross_refs,
+        "cross_ref_count": row["cross_ref_count"] if "cross_ref_count" in row else len(cross_refs),
         "published_at": row["published_at"].isoformat(),
         "crawled_at": row["crawled_at"].isoformat(),
         "reading_time_minutes": reading_mins,
@@ -202,6 +219,7 @@ async def list_articles(
     severity: Optional[str] = Query(None),
     q: Optional[str] = Query(None),
     today_only: bool = Query(False),
+    cross_only: bool = Query(False),
     tz_offset_minutes: int = Query(0, ge=-720, le=840),
     limit: int = Query(18, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -222,6 +240,9 @@ async def list_articles(
     if severity and severity.lower() != "all":
         params.append(severity.upper())
         conditions.append(f"severity = ${len(params)}")
+
+    if cross_only:
+        conditions.append("cross_ref_count > 0")
 
     if q and q.strip():
         params.append(f"%{q.strip()}%")
@@ -246,7 +267,7 @@ async def list_articles(
         f"""
         SELECT id, url, title, summary, content_text, image_url, source_name, source_domain,
                author, primary_category, secondary_categories, severity, cve_ids,
-               published_at, crawled_at
+               cross_refs, cross_ref_count, published_at, crawled_at
         FROM articles
         WHERE {where_clause}
         ORDER BY published_at DESC, id DESC
@@ -272,7 +293,7 @@ async def get_article(article_id: int):
         """
         SELECT id, url, title, summary, content_html, content_text, image_url,
                source_name, source_domain, author, primary_category, secondary_categories,
-               severity, cve_ids, published_at, crawled_at
+               severity, cve_ids, cross_refs, cross_ref_count, published_at, crawled_at
         FROM articles
         WHERE id = $1
         """,
@@ -300,6 +321,7 @@ async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
         start_utc,
     )
     total_count = await pool.fetchval("SELECT COUNT(*) FROM articles")
+    cross_referenced_count = await pool.fetchval("SELECT COUNT(*) FROM articles WHERE cross_ref_count > 0")
 
     cat_rows = await pool.fetch(
         """
@@ -356,7 +378,7 @@ async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
         ORDER BY day ASC
         """,
         tz_offset_minutes,
-        start_utc - timedelta(days=9),
+        start_utc - timedelta(days=75),
     )
     last_crawl = await pool.fetchrow(
         """
@@ -381,6 +403,7 @@ async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
         "today_count": today_count,
         "crawled_today_count": crawled_today_count,
         "total_count": total_count,
+        "cross_referenced_count": cross_referenced_count,
         "by_category": {r["primary_category"]: r["cnt"] for r in cat_rows},
         "today_by_category": {r["primary_category"]: r["cnt"] for r in today_cat_rows},
         "by_severity": {r["severity"]: r["cnt"] for r in sev_rows},

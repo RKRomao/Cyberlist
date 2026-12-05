@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ArrowUpRight, AlertTriangle, BarChart3, FilterX } from "lucide-react";
+import { ArrowUpRight, AlertTriangle, BarChart3, FilterX, GitCompareArrows } from "lucide-react";
 import {
   CATEGORY_MAP,
   SEVERITY_META,
@@ -175,7 +175,7 @@ function SeverityDonutChart({ bySeverity, selectedSeverity, onSelectSeverity }) 
 }
 
 function DailyDangerBarChart({ dailySeries }) {
-  const series = (dailySeries || []).slice(-10);
+  const series = dailySeries || [];
   const maxDay = Math.max(1, ...series.map((d) => d.total || 0));
 
   return (
@@ -184,7 +184,7 @@ function DailyDangerBarChart({ dailySeries }) {
         <div className="flex items-center gap-2">
           <BarChart3 className="h-4 w-4 text-emerald-400" />
           <h2 className="text-sm font-semibold text-white">
-            Notícias por Dia e Nível de Perigo
+            Histórico Diário ({series.length} dias) por Perigo
           </h2>
         </div>
 
@@ -206,54 +206,57 @@ function DailyDangerBarChart({ dailySeries }) {
           Sem dados diários suficientes para o gráfico.
         </div>
       ) : (
-        <div className="flex h-44 items-end gap-2 pt-4">
-          {series.map((dayItem) => {
-            const totalHeightPct = Math.max(
-              6,
-              Math.round((dayItem.total / maxDay) * 100)
-            );
-            const labelDay = dayItem.day.slice(5); // MM-DD
+        <div className="overflow-x-auto pb-1">
+          <div className="flex h-44 min-w-max items-end gap-1.5 pt-4">
+            {series.map((dayItem, idx) => {
+              const totalHeightPct = Math.max(
+                6,
+                Math.round((dayItem.total / maxDay) * 100)
+              );
+              const labelDay = dayItem.day.slice(5);
+              const showLabel = series.length <= 16 || idx % 4 === 0 || idx === series.length - 1;
 
-            return (
-              <div
-                key={dayItem.day}
-                className="group flex flex-1 flex-col items-center gap-1.5"
-                title={`${dayItem.day}: ${dayItem.total} notícias (Crítico: ${dayItem.CRITICAL}, Alto: ${dayItem.HIGH}, Médio: ${dayItem.MEDIUM}, Info: ${dayItem.INFO})`}
-              >
-                <span className="font-mono text-[10px] text-zinc-400 transition group-hover:text-white">
-                  {dayItem.total}
-                </span>
+              return (
+                <div
+                  key={dayItem.day}
+                  className="group flex w-6 flex-col items-center gap-1.5"
+                  title={`${dayItem.day}: ${dayItem.total} notícias (Crítico: ${dayItem.CRITICAL}, Alto: ${dayItem.HIGH}, Médio: ${dayItem.MEDIUM}, Info: ${dayItem.INFO})`}
+                >
+                  <span className="font-mono text-[9px] text-zinc-500 transition group-hover:text-white">
+                    {dayItem.total}
+                  </span>
 
-                <div className="flex h-28 w-full max-w-[38px] items-end justify-center rounded-md bg-zinc-950/80 p-0.5">
-                  <div
-                    className="flex w-full flex-col-reverse overflow-hidden rounded"
-                    style={{ height: `${totalHeightPct}%` }}
-                  >
-                    {SEVERITY_ORDER.slice()
-                      .reverse()
-                      .map((sevKey) => {
-                        const val = dayItem[sevKey] || 0;
-                        if (val === 0) return null;
-                        const segPct = (val / Math.max(1, dayItem.total)) * 100;
-                        return (
-                          <div
-                            key={sevKey}
-                            style={{
-                              height: `${segPct}%`,
-                              backgroundColor: SEVERITY_META[sevKey].color,
-                            }}
-                          />
-                        );
-                      })}
+                  <div className="flex h-28 w-full items-end justify-center rounded-sm bg-zinc-950/80 p-0.5">
+                    <div
+                      className="flex w-full flex-col-reverse overflow-hidden rounded-sm"
+                      style={{ height: `${totalHeightPct}%` }}
+                    >
+                      {SEVERITY_ORDER.slice()
+                        .reverse()
+                        .map((sevKey) => {
+                          const val = dayItem[sevKey] || 0;
+                          if (val === 0) return null;
+                          const segPct = (val / Math.max(1, dayItem.total)) * 100;
+                          return (
+                            <div
+                              key={sevKey}
+                              style={{
+                                height: `${segPct}%`,
+                                backgroundColor: SEVERITY_META[sevKey].color,
+                              }}
+                            />
+                          );
+                        })}
+                    </div>
                   </div>
-                </div>
 
-                <span className="font-mono text-[10px] text-zinc-500">
-                  {labelDay}
-                </span>
-              </div>
-            );
-          })}
+                  <span className="font-mono text-[9px] text-zinc-500">
+                    {showLabel ? labelDay : ""}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </div>
@@ -282,12 +285,13 @@ export default function InlineFeedPage({
       {/* Inline Rows Table */}
       <section className="overflow-hidden rounded-2xl border border-zinc-900 bg-[#050507]">
         {/* Table Header (desktop) */}
-        <div className="hidden grid-cols-[120px_56px_1fr_160px_160px_110px_56px] items-center gap-3 border-b border-zinc-900 bg-zinc-950 px-4 py-3 font-mono text-[11px] uppercase tracking-wider text-zinc-500 md:grid">
+        <div className="hidden grid-cols-[115px_52px_1fr_145px_145px_115px_100px_50px] items-center gap-3 border-b border-zinc-900 bg-zinc-950 px-4 py-3 font-mono text-[11px] uppercase tracking-wider text-zinc-500 md:grid">
           <span>Perigo</span>
           <span>Capa</span>
           <span>Notícia</span>
           <span>Categoria</span>
           <span>Fonte</span>
+          <span>Cross-Info</span>
           <span>Data</span>
           <span className="text-right">Ler</span>
         </div>
@@ -297,6 +301,7 @@ export default function InlineFeedPage({
             const sev = SEVERITY_META[article.severity] || SEVERITY_META.INFO;
             const cat =
               CATEGORY_MAP[article.primary_category] || CATEGORY_MAP.software;
+            const xrefCount = article.cross_ref_count || 0;
 
             return (
               <div
@@ -310,7 +315,7 @@ export default function InlineFeedPage({
                 }}
                 tabIndex={0}
                 role="button"
-                className="group grid cursor-pointer grid-cols-1 items-center gap-2.5 px-4 py-3 transition hover:bg-zinc-950/90 focus:bg-zinc-950 focus:outline-none md:grid-cols-[120px_56px_1fr_160px_160px_110px_56px] md:gap-3"
+                className="group grid cursor-pointer grid-cols-1 items-center gap-2.5 px-4 py-3 transition hover:bg-zinc-950/90 focus:bg-zinc-950 focus:outline-none md:grid-cols-[115px_52px_1fr_145px_145px_115px_100px_50px] md:gap-3"
               >
                 {/* Danger Level */}
                 <div className="flex items-center gap-2">
@@ -353,6 +358,20 @@ export default function InlineFeedPage({
                 {/* Source */}
                 <div className="truncate text-xs text-zinc-400">
                   {article.source_name}
+                </div>
+
+                {/* Cross-Info */}
+                <div>
+                  {xrefCount > 0 ? (
+                    <span className="inline-flex items-center gap-1 rounded-md border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] font-medium text-cyan-300">
+                      <GitCompareArrows className="h-3 w-3" />
+                      +{xrefCount} {xrefCount === 1 ? "fonte" : "fontes"}
+                    </span>
+                  ) : (
+                    <span className="font-mono text-[11px] text-zinc-600">
+                      1 fonte
+                    </span>
+                  )}
                 </div>
 
                 {/* Date */}

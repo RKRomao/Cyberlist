@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -44,11 +44,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r services/crawler/requirements.txt -r services/classifier/requirements.txt
 
-      - name: Crawl cybersecurity sources and build static JSON feed
+      - name: Crawl sources, update JSON DB, and build static feed
         run: |
           python scripts/generate_static_feed.py \
             --out-dir services/frontend/public \
+            --db-path database/news_db.json \
             --existing-url "${{ steps.pages.outputs.base_url }}"
+
+      - name: Persist updated JSON database in repository
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet database/news_db.json || [ -n "$(git ls-files --others --exclude-standard database/news_db.json)" ]; then
+            git add database/news_db.json
+            git commit -m "chore(db): atualizar base de dados JSON de notícias [skip ci]"
+            git push
+          fi
 
       - name: Setup Node.js 20
         uses: actions/setup-node@v4

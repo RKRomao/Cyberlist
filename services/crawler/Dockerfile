@@ -7,7 +7,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl libxml2 li
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py .
+COPY cross_ref.py app.py ./
 
 EXPOSE 8002
 

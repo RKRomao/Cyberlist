@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { X, ExternalLink, Clock, User, Calendar } from "lucide-react";
-import { CATEGORY_MAP, SEVERITY_STYLES, formatFullDateTime } from "../utils/categories";
+import { X, ExternalLink, Clock, User, Calendar, GitCompareArrows } from "lucide-react";
+import { CATEGORY_MAP, SEVERITY_STYLES, formatFullDateTime, formatRelativeOrDate } from "../utils/categories";
 import { fetchArticleDetail, getFallbackImageUrl, resolveArticleImageUrl } from "../utils/api";
 
-export default function ArticleModal({ articleId, onClose }) {
+export default function ArticleModal({ articleId, onClose, onSwitchArticle }) {
   const [article, setArticle] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -169,6 +169,65 @@ export default function ArticleModal({ articleId, onClose }) {
                 className="max-h-[420px] w-full object-cover"
               />
             </div>
+
+            {/* Cross-Source Corroboration Panel */}
+            {article.cross_refs && article.cross_refs.length > 0 && (
+              <div className="mb-8 rounded-2xl border border-cyan-500/25 bg-cyan-950/15 p-4 sm:p-5">
+                <div className="mb-3 flex items-center gap-2">
+                  <GitCompareArrows className="h-4 w-4 text-cyan-400" />
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-cyan-300">
+                    Informação Cruzada de Outras Fontes ({article.cross_refs.length})
+                  </h2>
+                </div>
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {article.cross_refs.map((ref, idx) => {
+                    const refSev = SEVERITY_STYLES[ref.severity] || SEVERITY_STYLES.INFO;
+                    return (
+                      <div
+                        key={`${ref.source_name}-${idx}`}
+                        className="flex flex-col justify-between gap-2 rounded-xl border border-zinc-800/90 bg-black/70 p-3 transition hover:border-cyan-500/40"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono text-[11px] font-semibold text-cyan-300">
+                            {ref.source_name}
+                          </span>
+                          <span className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${refSev}`}>
+                            {ref.severity}
+                          </span>
+                        </div>
+                        <p className="line-clamp-2 text-xs font-medium text-zinc-200">
+                          {ref.title}
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+                          <span className="truncate font-mono text-zinc-500">
+                            {ref.match_reason} • {formatRelativeOrDate(ref.published_at)}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {ref.id && onSwitchArticle && (
+                              <button
+                                type="button"
+                                onClick={() => onSwitchArticle(ref.id)}
+                                className="font-medium text-emerald-400 hover:underline"
+                              >
+                                Ler aqui
+                              </button>
+                            )}
+                            <a
+                              href={ref.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-0.5 text-zinc-400 hover:text-white"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             {/* Full Article Content */}
             {article.content_html ? (
