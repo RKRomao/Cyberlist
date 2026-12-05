@@ -92,7 +92,6 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
 
   const dailySeries = Object.keys(dailyMap)
     .sort()
-    .slice(-75)
     .map((k) => dailyMap[k]);
 
   const bySource = Object.entries(bySourceMap)

@@ -373,12 +373,10 @@ async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
             COUNT(*) FILTER (WHERE severity = 'MEDIUM')::int AS medium,
             COUNT(*) FILTER (WHERE severity = 'INFO')::int AS info
         FROM articles
-        WHERE published_at >= $2
         GROUP BY day
         ORDER BY day ASC
         """,
         tz_offset_minutes,
-        start_utc - timedelta(days=75),
     )
     last_crawl = await pool.fetchrow(
         """

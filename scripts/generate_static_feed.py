@@ -216,7 +216,7 @@ async def build_static_bundle(
             bucket["total"] += 1
             bucket[sev] = bucket.get(sev, 0) + 1
 
-    daily_series = [daily_map[k] for k in sorted(daily_map.keys())[-75:]]
+    daily_series = [daily_map[k] for k in sorted(daily_map.keys())]
     by_source = [{"name": k, "count": v} for k, v in sorted(by_source_map.items(), key=lambda kv: kv[1], reverse=True)]
 
     stats_payload = {
