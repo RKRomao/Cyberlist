@@ -56,9 +56,38 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet database/news_db.json || [ -n "$(git ls-files --others --exclude-standard database/news_db.json)" ]; then
-            git add database/news_db.json
-            git commit -m "chore(db): atualizar base de dados JSON de notícias [skip ci]"
-            git push
+            BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+            if [ "$BRANCH" = "HEAD" ]; then
+              BRANCH="${GITHUB_REF_NAME:-main}"
+            fi
+            TMP_DB="$(mktemp)"
+            cp database/news_db.json "$TMP_DB"
+
+            for attempt in 1 2 3; do
+              git fetch --depth=1 origin "$BRANCH"
+              git reset --hard FETCH_HEAD
+              cp "$TMP_DB" database/news_db.json
+
+              if git diff --quiet database/news_db.json && [ -z "$(git ls-files --others --exclude-standard database/news_db.json)" ]; then
+                echo "No changes to database/news_db.json after syncing with origin/$BRANCH."
+                break
+              fi
+
+              git add database/news_db.json
+              git commit -m "chore(db): atualizar base de dados JSON de notícias [skip ci]"
+              if git push origin "HEAD:$BRANCH"; then
+                break
+              fi
+
+              if [ "$attempt" -eq 3 ]; then
+                rm -f "$TMP_DB"
+                echo "Failed to push database/news_db.json after 3 attempts."
+                exit 1
+              fi
+              sleep 2
+            done
+
+            rm -f "$TMP_DB"
           fi
 
       - name: Setup Node.js 20
