@@ -33,7 +33,7 @@ export default function ArticleModal({ articleId, onClose, onSwitchArticle }) {
     if (!articleId) {
       setArticle(null);
       setError(null);
-      setLoading(false);
+      setLoading(true);
       return;
     }
 
@@ -115,7 +115,7 @@ export default function ArticleModal({ articleId, onClose, onSwitchArticle }) {
           </div>
         </div>
 
-        {loading ? (
+        {loading || (!error && !article) ? (
           <div className="space-y-4 p-8">
             <div className="h-8 w-3/4 animate-pulse rounded-lg bg-zinc-900" />
             <div className="h-64 w-full animate-pulse rounded-xl bg-zinc-900" />
