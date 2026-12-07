@@ -141,6 +141,9 @@ export default function App() {
     return () => observer.disconnect();
   }, [hasMore, loading, loadingMore, articles.length, fetchArticles]);
 
+  const handleCloseArticle = useCallback(() => setActiveArticleId(null), []);
+  const handleSwitchArticle = useCallback((id) => setActiveArticleId(id), []);
+
   const handleTriggerCrawl = async () => {
     setIsCrawling(true);
     try {
@@ -267,8 +270,8 @@ export default function App() {
 
       <ArticleModal
         articleId={activeArticleId}
-        onClose={() => setActiveArticleId(null)}
-        onSwitchArticle={(id) => setActiveArticleId(id)}
+        onClose={handleCloseArticle}
+        onSwitchArticle={handleSwitchArticle}
       />
     </div>
   );

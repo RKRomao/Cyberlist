@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { X, ExternalLink, Clock, User, Calendar, GitCompareArrows } from "lucide-react";
 import { CATEGORY_MAP, SEVERITY_STYLES, formatFullDateTime, formatRelativeOrDate } from "../utils/categories";
 import { fetchArticleDetail, getFallbackImageUrl, resolveArticleImageUrl } from "../utils/api";
@@ -7,12 +7,42 @@ export default function ArticleModal({ articleId, onClose, onSwitchArticle }) {
   const [article, setArticle] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
+  const backdropRef = useRef(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const isOpen = Boolean(articleId);
 
   useEffect(() => {
-    if (!articleId) return;
+    if (!isOpen) return;
+
+    const onKey = (e) => {
+      if (e.key === "Escape") onCloseRef.current?.();
+    };
+    window.addEventListener("keydown", onKey);
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!articleId) {
+      setArticle(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+
     let active = true;
     setLoading(true);
     setError(null);
+    if (backdropRef.current) {
+      backdropRef.current.scrollTop = 0;
+    }
 
     fetchArticleDetail(articleId)
       .then((data) => {
@@ -28,18 +58,10 @@ export default function ArticleModal({ articleId, onClose, onSwitchArticle }) {
         }
       });
 
-    const onKey = (e) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKey);
-    document.body.style.overflow = "hidden";
-
     return () => {
       active = false;
-      window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = "";
     };
-  }, [articleId, onClose]);
+  }, [articleId]);
 
   if (!articleId) return null;
 
@@ -48,6 +70,7 @@ export default function ArticleModal({ articleId, onClose, onSwitchArticle }) {
 
   return (
     <div
+      ref={backdropRef}
       className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/85 p-3 backdrop-blur-md sm:p-6"
       onClick={onClose}
     >
