@@ -1,5 +1,5 @@
 import React from "react";
-import { RefreshCw, Search, Shield, Calendar, LayoutGrid, List, GitCompareArrows } from "lucide-react";
+import { RefreshCw, Search, Shield, Calendar, LayoutGrid, List, GitCompareArrows, Layers } from "lucide-react";
 
 export default function Header({
   activePage,
@@ -11,6 +11,8 @@ export default function Header({
   onToggleTodayOnly,
   crossOnly,
   onToggleCrossOnly,
+  dedupOnly,
+  onToggleDedupOnly,
   selectedSource,
   onSourceChange,
   isCrawling,
@@ -153,6 +155,25 @@ export default function Header({
               <GitCompareArrows className="h-4 w-4" />
               <span>Cross-Info</span>
               <span className="font-mono text-xs opacity-75">{crossCount}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleDedupOnly}
+              disabled={selectedSource !== "all"}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+                dedupOnly && selectedSource === "all"
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-zinc-800 bg-zinc-950 text-zinc-400 hover:border-zinc-700 hover:text-zinc-200"
+              }`}
+              title={
+                selectedSource !== "all"
+                  ? "Agrupamento desativado ao filtrar por uma fonte específica"
+                  : "Agrupar notícias repetidas de fontes diferentes num único card"
+              }
+            >
+              <Layers className="h-4 w-4" />
+              <span>Agrupar</span>
             </button>
 
             <button

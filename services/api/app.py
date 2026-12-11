@@ -53,11 +53,15 @@ CREATE TABLE IF NOT EXISTS articles (
     cve_ids TEXT[] NOT NULL DEFAULT '{}',
     cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
     cross_ref_count INTEGER NOT NULL DEFAULT 0,
+    cluster_id BIGINT,
+    is_duplicate BOOLEAN NOT NULL DEFAULT FALSE,
     published_at TIMESTAMPTZ NOT NULL,
     crawled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_ref_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS cluster_id BIGINT;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN NOT NULL DEFAULT FALSE;
 CREATE TABLE IF NOT EXISTS crawl_runs (
     id SERIAL PRIMARY KEY,
     started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -186,6 +190,8 @@ def serialize_article_row(row: asyncpg.Record, include_body: bool = False) -> Di
         "cve_ids": list(row["cve_ids"] or []),
         "cross_refs": cross_refs,
         "cross_ref_count": row["cross_ref_count"] if "cross_ref_count" in row else len(cross_refs),
+        "cluster_id": row["cluster_id"] if "cluster_id" in row else row["id"],
+        "is_duplicate": bool(row["is_duplicate"]) if "is_duplicate" in row else False,
         "published_at": row["published_at"].isoformat(),
         "crawled_at": row["crawled_at"].isoformat(),
         "reading_time_minutes": reading_mins,
@@ -220,6 +226,7 @@ async def list_articles(
     q: Optional[str] = Query(None),
     today_only: bool = Query(False),
     cross_only: bool = Query(False),
+    dedup: bool = Query(True),
     tz_offset_minutes: int = Query(0, ge=-720, le=840),
     limit: int = Query(18, ge=1, le=200),
     offset: int = Query(0, ge=0),
@@ -227,6 +234,9 @@ async def list_articles(
     assert pool is not None
     conditions = ["1=1"]
     params: List[Any] = []
+
+    if dedup and (not source or source == "all"):
+        conditions.append("NOT is_duplicate")
 
     if category and category != "all":
         params.append(category)
@@ -267,7 +277,7 @@ async def list_articles(
         f"""
         SELECT id, url, title, summary, content_text, image_url, source_name, source_domain,
                author, primary_category, secondary_categories, severity, cve_ids,
-               cross_refs, cross_ref_count, published_at, crawled_at
+               cross_refs, cross_ref_count, cluster_id, is_duplicate, published_at, crawled_at
         FROM articles
         WHERE {where_clause}
         ORDER BY published_at DESC, id DESC
@@ -293,7 +303,7 @@ async def get_article(article_id: int):
         """
         SELECT id, url, title, summary, content_html, content_text, image_url,
                source_name, source_domain, author, primary_category, secondary_categories,
-               severity, cve_ids, cross_refs, cross_ref_count, published_at, crawled_at
+               severity, cve_ids, cross_refs, cross_ref_count, cluster_id, is_duplicate, published_at, crawled_at
         FROM articles
         WHERE id = $1
         """,
@@ -305,36 +315,43 @@ async def get_article(article_id: int):
 
 
 @app.get("/api/stats/daily")
-async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
+async def get_daily_stats(
+    tz_offset_minutes: int = Query(0, ge=-720, le=840),
+    dedup: bool = Query(True),
+):
     assert pool is not None
     offset_delta = timedelta(minutes=tz_offset_minutes)
     now_local = datetime.now(timezone.utc) + offset_delta
     start_local = now_local.replace(hour=0, minute=0, second=0, microsecond=0)
     start_utc = start_local - offset_delta
+    dedup_clause = "NOT is_duplicate" if dedup else "TRUE"
 
     today_count = await pool.fetchval(
-        "SELECT COUNT(*) FROM articles WHERE published_at >= $1",
+        f"SELECT COUNT(*) FROM articles WHERE published_at >= $1 AND {dedup_clause}",
         start_utc,
     )
     crawled_today_count = await pool.fetchval(
-        "SELECT COUNT(*) FROM articles WHERE crawled_at >= $1",
+        f"SELECT COUNT(*) FROM articles WHERE crawled_at >= $1 AND {dedup_clause}",
         start_utc,
     )
-    total_count = await pool.fetchval("SELECT COUNT(*) FROM articles")
-    cross_referenced_count = await pool.fetchval("SELECT COUNT(*) FROM articles WHERE cross_ref_count > 0")
+    total_count = await pool.fetchval(f"SELECT COUNT(*) FROM articles WHERE {dedup_clause}")
+    cross_referenced_count = await pool.fetchval(
+        f"SELECT COUNT(*) FROM articles WHERE cross_ref_count > 0 AND {dedup_clause}"
+    )
 
     cat_rows = await pool.fetch(
-        """
+        f"""
         SELECT primary_category, COUNT(*)::int AS cnt
         FROM articles
+        WHERE {dedup_clause}
         GROUP BY primary_category
         """
     )
     today_cat_rows = await pool.fetch(
-        """
+        f"""
         SELECT primary_category, COUNT(*)::int AS cnt
         FROM articles
-        WHERE published_at >= $1
+        WHERE published_at >= $1 AND {dedup_clause}
         GROUP BY primary_category
         """,
         start_utc,
@@ -348,23 +365,24 @@ async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
         """
     )
     sev_rows = await pool.fetch(
-        """
+        f"""
         SELECT severity, COUNT(*)::int AS cnt
         FROM articles
+        WHERE {dedup_clause}
         GROUP BY severity
         """
     )
     today_sev_rows = await pool.fetch(
-        """
+        f"""
         SELECT severity, COUNT(*)::int AS cnt
         FROM articles
-        WHERE published_at >= $1
+        WHERE published_at >= $1 AND {dedup_clause}
         GROUP BY severity
         """,
         start_utc,
     )
     daily_rows = await pool.fetch(
-        """
+        f"""
         SELECT
             TO_CHAR((published_at + ($1 * INTERVAL '1 minute'))::date, 'YYYY-MM-DD') AS day,
             COUNT(*)::int AS total,
@@ -373,6 +391,7 @@ async def get_daily_stats(tz_offset_minutes: int = Query(0, ge=-720, le=840)):
             COUNT(*) FILTER (WHERE severity = 'MEDIUM')::int AS medium,
             COUNT(*) FILTER (WHERE severity = 'INFO')::int AS info
         FROM articles
+        WHERE {dedup_clause}
         GROUP BY day
         ORDER BY day ASC
         """,

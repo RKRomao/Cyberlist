@@ -36,6 +36,7 @@ export default function App() {
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [todayOnly, setTodayOnly] = useState(false);
   const [crossOnly, setCrossOnly] = useState(false);
+  const [dedupOnly, setDedupOnly] = useState(true);
 
   const [activeArticleId, setActiveArticleId] = useState(null);
   const [isCrawling, setIsCrawling] = useState(false);
@@ -75,14 +76,14 @@ export default function App() {
   const fetchStats = useCallback(
     async (forceRefresh = false) => {
       try {
-        const data = await fetchStatsData({ tzOffset, forceRefresh });
+        const data = await fetchStatsData({ tzOffset, forceRefresh, dedup: dedupOnly });
         setStats(data);
         setIsCrawling(Boolean(data?.last_crawl?.is_running));
       } catch {
         // ignore transient network errors
       }
     },
-    [tzOffset]
+    [tzOffset, dedupOnly]
   );
 
   const fetchArticles = useCallback(
@@ -97,6 +98,7 @@ export default function App() {
           tzOffset,
           todayOnly,
           crossOnly,
+          dedup: dedupOnly,
           category: selectedCategory,
           source: selectedSource,
           severity: selectedSeverity,
@@ -110,7 +112,7 @@ export default function App() {
         setLoadingMore(false);
       }
     },
-    [pageSize, selectedCategory, selectedSource, selectedSeverity, debouncedQuery, todayOnly, crossOnly, tzOffset]
+    [pageSize, selectedCategory, selectedSource, selectedSeverity, debouncedQuery, todayOnly, crossOnly, dedupOnly, tzOffset]
   );
 
   useEffect(() => {
@@ -175,6 +177,8 @@ export default function App() {
         onToggleTodayOnly={() => setTodayOnly((v) => !v)}
         crossOnly={crossOnly}
         onToggleCrossOnly={() => setCrossOnly((v) => !v)}
+        dedupOnly={dedupOnly}
+        onToggleDedupOnly={() => setDedupOnly((v) => !v)}
         selectedSource={selectedSource}
         onSourceChange={setSelectedSource}
         isCrawling={isCrawling}

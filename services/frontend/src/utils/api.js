@@ -46,9 +46,9 @@ async function ensureStaticData(forceRefresh = false) {
   return { items: staticArticlesCache, meta: staticMetaCache };
 }
 
-export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
+export async function fetchStatsData({ tzOffset, forceRefresh = false, dedup = true }) {
   if (!IS_STATIC_MODE) {
-    const res = await fetch(`/api/stats/daily?tz_offset_minutes=${tzOffset}`);
+    const res = await fetch(`/api/stats/daily?tz_offset_minutes=${tzOffset}&dedup=${Boolean(dedup)}`);
     if (!res.ok) throw new Error("Falha ao carregar estatísticas");
     return res.json();
   }
@@ -62,16 +62,20 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
   const dailyMap = {};
   let todayCount = 0;
   let crossReferencedCount = 0;
+  let visibleTotal = 0;
 
   for (const item of items) {
+    const src = item.source_name || "Fonte";
+    bySourceMap[src] = (bySourceMap[src] || 0) + 1;
+    if (dedup && item.is_duplicate) continue;
+
+    visibleTotal += 1;
     const cat = item.primary_category || "software";
     const sev = item.severity || "INFO";
-    const src = item.source_name || "Fonte";
     const dayKey = getLocalDayKey(item.published_at);
 
     byCategory[cat] = (byCategory[cat] || 0) + 1;
     bySeverity[sev] = (bySeverity[sev] || 0) + 1;
-    bySourceMap[src] = (bySourceMap[src] || 0) + 1;
     if ((item.cross_ref_count || 0) > 0) crossReferencedCount += 1;
     if (dayKey === todayKey) todayCount += 1;
     if (dayKey) {
@@ -101,7 +105,7 @@ export async function fetchStatsData({ tzOffset, forceRefresh = false }) {
   return {
     date: todayKey,
     today_count: todayCount,
-    total_count: items.length,
+    total_count: visibleTotal,
     cross_referenced_count: crossReferencedCount,
     by_category: byCategory,
     by_severity: bySeverity,
@@ -122,6 +126,7 @@ export async function fetchArticlesList({
   tzOffset,
   todayOnly,
   crossOnly,
+  dedup = true,
   category,
   source,
   severity,
@@ -134,6 +139,7 @@ export async function fetchArticlesList({
       tz_offset_minutes: String(tzOffset),
       today_only: String(todayOnly),
       cross_only: String(Boolean(crossOnly)),
+      dedup: String(Boolean(dedup)),
     });
     if (category && category !== "all") params.set("category", category);
     if (source && source !== "all") params.set("source", source);
@@ -150,6 +156,9 @@ export async function fetchArticlesList({
   const qLower = (query || "").trim().toLowerCase();
 
   const filtered = items.filter((item) => {
+    if (dedup && (!source || source === "all") && item.is_duplicate) {
+      return false;
+    }
     if (category && category !== "all") {
       const secs = item.secondary_categories || [];
       if (item.primary_category !== category && !secs.includes(category)) {

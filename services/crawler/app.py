@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 from dateutil import parser as date_parser
 from fastapi import BackgroundTasks, FastAPI, Query
 
-from cross_ref import compute_cross_references
+from cross_ref import analyze_articles
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [CRAWLER] %(levelname)s: %(message)s")
 logger = logging.getLogger("crawler")
@@ -77,17 +77,22 @@ CREATE TABLE IF NOT EXISTS articles (
     cve_ids TEXT[] NOT NULL DEFAULT '{}',
     cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb,
     cross_ref_count INTEGER NOT NULL DEFAULT 0,
+    cluster_id BIGINT,
+    is_duplicate BOOLEAN NOT NULL DEFAULT FALSE,
     published_at TIMESTAMPTZ NOT NULL,
     crawled_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_refs JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE articles ADD COLUMN IF NOT EXISTS cross_ref_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS cluster_id BIGINT;
+ALTER TABLE articles ADD COLUMN IF NOT EXISTS is_duplicate BOOLEAN NOT NULL DEFAULT FALSE;
 
 CREATE INDEX IF NOT EXISTS idx_articles_published_at ON articles (published_at DESC);
 CREATE INDEX IF NOT EXISTS idx_articles_primary_category ON articles (primary_category);
 CREATE INDEX IF NOT EXISTS idx_articles_source_name ON articles (source_name);
 CREATE INDEX IF NOT EXISTS idx_articles_cross_ref_count ON articles (cross_ref_count DESC);
+CREATE INDEX IF NOT EXISTS idx_articles_is_duplicate ON articles (is_duplicate);
 
 CREATE TABLE IF NOT EXISTS crawl_runs (
     id SERIAL PRIMARY KEY,
@@ -697,23 +702,42 @@ async def refresh_cross_references():
     assert pool is not None
     rows = await pool.fetch(
         """
-        SELECT id, url, title, source_name, source_domain, published_at, severity, cve_ids
+        SELECT id, url, title, summary, LEFT(content_text, 900) AS content_text,
+               image_url, source_name, source_domain, published_at, severity, cve_ids
         FROM articles
         ORDER BY published_at DESC
         """
     )
     items = [dict(r) for r in rows]
-    xref_map = compute_cross_references(items, key_field="id", max_refs=6)
+    xref_map, cluster_map = analyze_articles(items, key_field="id", max_refs=8)
     async with pool.acquire() as conn:
-        for aid, refs in xref_map.items():
+        for item in items:
+            aid = item["id"]
+            refs = xref_map.get(aid, [])
+            cl_info = cluster_map.get(aid, {})
             await conn.execute(
-                "UPDATE articles SET cross_refs = $2::jsonb, cross_ref_count = $3 WHERE id = $1",
+                """
+                UPDATE articles
+                SET cross_refs = $2::jsonb,
+                    cross_ref_count = $3,
+                    cluster_id = $4,
+                    is_duplicate = $5
+                WHERE id = $1
+                """,
                 aid,
                 json.dumps(refs),
                 len(refs),
+                cl_info.get("cluster_id", aid),
+                bool(cl_info.get("is_duplicate", False)),
             )
     corroborated = sum(1 for refs in xref_map.values() if refs)
-    logger.info("Cross-references updated: %d/%d articles linked across sources", corroborated, len(items))
+    collapsed = sum(1 for v in cluster_map.values() if v.get("is_duplicate"))
+    logger.info(
+        "Cross-references updated: %d/%d articles linked across sources (%d duplicates clustered)",
+        corroborated,
+        len(items),
+        collapsed,
+    )
 
 
 async def run_crawl_cycle(force_backfill: bool = False) -> Dict[str, Any]:

@@ -157,12 +157,15 @@ async def build_static_bundle(
 
     sorted_items = sorted(by_url.values(), key=lambda x: x.get("published_at", ""), reverse=True)[:max_archive]
 
-    # Compute cross-source references across ALL saved articles
-    xref_map = cross_ref_mod.compute_cross_references(sorted_items, key_field="id", max_refs=6)
+    # Compute cross-source references and story clusters across ALL saved articles
+    xref_map, cluster_map = cross_ref_mod.analyze_articles(sorted_items, key_field="id", max_refs=8)
     for item in sorted_items:
         refs = xref_map.get(item["id"], [])
+        cl_info = cluster_map.get(item["id"], {})
         item["cross_refs"] = refs
         item["cross_ref_count"] = len(refs)
+        item["cluster_id"] = cl_info.get("cluster_id", item["id"])
+        item["is_duplicate"] = bool(cl_info.get("is_duplicate", False))
 
     # Persist the full JSON database
     save_json_database(db_path, sorted_items)
@@ -197,14 +200,16 @@ async def build_static_bundle(
     cross_referenced_count = 0
 
     for item in index_items:
+        src = item.get("source_name", "Unknown")
+        by_source_map[src] = by_source_map.get(src, 0) + 1
+        if item.get("is_duplicate"):
+            continue
         cat = item.get("primary_category", "software")
         sev = item.get("severity", "INFO")
-        src = item.get("source_name", "Unknown")
         day = (item.get("published_at") or "")[:10]
 
         by_category[cat] = by_category.get(cat, 0) + 1
         by_severity[sev] = by_severity.get(sev, 0) + 1
-        by_source_map[src] = by_source_map.get(src, 0) + 1
         if item.get("cross_ref_count", 0) > 0:
             cross_referenced_count += 1
         if day == today_prefix:
@@ -219,10 +224,11 @@ async def build_static_bundle(
     daily_series = [daily_map[k] for k in sorted(daily_map.keys())]
     by_source = [{"name": k, "count": v} for k, v in sorted(by_source_map.items(), key=lambda kv: kv[1], reverse=True)]
 
+    unique_count = sum(1 for item in index_items if not item.get("is_duplicate"))
     stats_payload = {
         "date": today_prefix,
         "today_count": today_count,
-        "total_count": len(index_items),
+        "total_count": unique_count,
         "cross_referenced_count": cross_referenced_count,
         "by_category": by_category,
         "by_severity": by_severity,
