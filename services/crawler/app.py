@@ -622,6 +622,17 @@ async def gather_all_sources(backfill: bool = False) -> List[Dict[str, Any]]:
                 max_pages=2 if backfill else 1,
                 per_page=50 if backfill else 15,
             ),
+            # Cibersegurança.pt (Portugal)
+            fetch_wp_json_since(
+                client,
+                "https://www.ciberseguranca.pt/wp-json/wp/v2/posts",
+                "Cibersegurança.pt",
+                "ciberseguranca.pt",
+                since_iso if backfill else inc_since_iso,
+                SIMPLE_HEADERS,
+                max_pages=5 if backfill else 1,
+                per_page=50 if backfill else MAX_ITEMS_PER_SOURCE,
+            ),
             # The Hacker News
             fetch_thn_since(
                 client,

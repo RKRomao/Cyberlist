@@ -38,7 +38,7 @@ export default function Header({
                   CyberSec<span className="text-emerald-400">.feed</span>
                 </h1>
                 <p className="text-xs text-zinc-500">
-                  cybersecuritynews.com + fontes globais em tempo real
+                  cybersecuritynews.com + fontes globais e PT em tempo real
                 </p>
               </div>
             </div>

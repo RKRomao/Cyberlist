@@ -56,6 +56,21 @@ STOPWORDS: Set[str] = {
     "there", "here", "then", "now", "however", "although", "including", "especially",
     "particular", "reportedly", "recently", "previously", "currently", "public", "private",
     "sandbox", "escape", "instructions", "cryptography", "cryptographic",
+    # Portuguese filler words for Portuguese cybersecurity sources
+    "para", "como", "esta", "estao", "sobre", "mais", "pode", "podem", "seus", "suas",
+    "pela", "pelo", "pelos", "pelas", "alvo", "ataque", "ataques", "ciberataque",
+    "ciberataques", "falha", "falhas", "dados", "seguranca", "ciberseguranca",
+    "atacantes", "atacante", "servidores", "servidor", "risco", "riscos", "alerta",
+    "alertas", "noticia", "noticias", "entre", "apos", "antes", "durante", "mesmo",
+    "mesma", "ainda", "onde", "quando", "porque", "quais", "qual", "quem", "tudo",
+    "todos", "todas", "outro", "outra", "outros", "outras", "novo", "nova", "novos",
+    "novas", "sido", "sendo", "foram", "serao", "fazer", "feito", "feita", "portugal",
+    "portugues", "portuguesa", "milhoes", "milhares", "empresas", "empresa",
+    "utilizadores", "utilizador", "clientes", "cliente", "contas", "conta",
+    "sistema", "sistemas", "expostos", "expostas", "exposto", "exposta", "revela",
+    "revelam", "confirma", "confirmam", "avisa", "avisam", "acontece", "vista",
+    "qualquer", "fornecedor", "fornecedores", "vulnerabilidade", "vulnerabilidades",
+    "codigo", "remota", "remoto", "crise", "ameaca", "ameacas",
 }
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
