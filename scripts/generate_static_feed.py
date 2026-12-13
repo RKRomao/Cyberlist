@@ -18,7 +18,7 @@ import math
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import httpx
 
@@ -77,7 +77,7 @@ async def build_static_bundle(
     db_path: Path,
     existing_base_url: str = "",
     force_backfill: bool = False,
-    max_archive: int = 2500,
+    max_archive: Optional[int] = None,
 ):
     data_dir = out_dir / "data"
     articles_dir = data_dir / "articles"
@@ -155,7 +155,9 @@ async def build_static_bundle(
         except Exception:
             pass
 
-    sorted_items = sorted(by_url.values(), key=lambda x: x.get("published_at", ""), reverse=True)[:max_archive]
+    sorted_items = sorted(by_url.values(), key=lambda x: x.get("published_at", ""), reverse=True)
+    if max_archive and max_archive > 0:
+        sorted_items = sorted_items[:max_archive]
 
     # Compute cross-source references and story clusters across ALL saved articles
     xref_map, cluster_map = cross_ref_mod.analyze_articles(sorted_items, key_field="id", max_refs=8)
