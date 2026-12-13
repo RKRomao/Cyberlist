@@ -581,6 +581,31 @@ async def fetch_cisa_kev_since(client: httpx.AsyncClient, since_date_prefix: str
     return items
 
 
+SPONSORED_URL_PATTERNS = re.compile(
+    r"/(?:sponsored|advertorial|partner-content|webinar|webinars)/|[?&]utm_medium=sponsored\b",
+    re.I,
+)
+SPONSORED_TEXT_PATTERNS = re.compile(
+    r"\b(?:sponsored\s+(?:post|content|article)|advertorial|partner\s+content|paid\s+post|"
+    r"brought\s+to\s+you\s+by|this\s+webinar|webinar\s+(?:reveals|explains|shows)|"
+    r"(?:join|register\s+for)\s+(?:the|this|our)\s+webinar|(?:live|on-demand)\s+webinar|"
+    r"download\s+(?:the|this|our)\s+(?:ebook|whitepaper)|book\s+a\s+demo|request\s+a\s+demo)\b",
+    re.I,
+)
+
+
+def is_sponsored_article(item: Dict[str, Any]) -> bool:
+    """Return True if the article is sponsored content, an advertorial, or a promotional webinar."""
+    url = str(item.get("url") or "")
+    if SPONSORED_URL_PATTERNS.search(url):
+        return True
+    cats = [str(c).lower() for c in (item.get("source_categories") or [])]
+    if any(c in ("sponsored", "advertisement", "advertorial", "partner content", "webinar") for c in cats):
+        return True
+    text = f"{item.get('title') or ''} {item.get('summary') or ''}"
+    return bool(SPONSORED_TEXT_PATTERNS.search(text))
+
+
 async def gather_all_sources(backfill: bool = False) -> List[Dict[str, Any]]:
     since_dt = parse_dt(BACKFILL_SINCE)
     since_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -694,6 +719,8 @@ async def gather_all_sources(backfill: bool = False) -> List[Dict[str, Any]]:
     for batch in batches:
         if isinstance(batch, list):
             for item in batch:
+                if is_sponsored_article(item):
+                    continue
                 u = item["url"].strip()
                 if u not in dedup or len(item.get("content_text", "")) > len(dedup[u].get("content_text", "")):
                     dedup[u] = item
