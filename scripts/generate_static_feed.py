@@ -88,10 +88,7 @@ async def build_static_bundle(
         svg = api_mod.build_fallback_svg(cat_id, title="CyberSec Feed", source="CYBERSEC.FEED", severity="INFO")
         (data_dir / f"fallback-{cat_id}.svg").write_bytes(svg)
 
-    by_url = {
-        url: item for url, item in load_json_database(db_path).items()
-        if not crawler_mod.is_sponsored_article(item)
-    }
+    by_url = load_json_database(db_path)
     has_october = any((it.get("published_at") or "").startswith("2026-10-") for it in by_url.values())
     do_backfill = force_backfill or len(by_url) < 250 or not has_october
 
@@ -99,8 +96,6 @@ async def build_static_bundle(
     raw_articles = await crawler_mod.gather_all_sources(backfill=do_backfill)
 
     for art in raw_articles:
-        if crawler_mod.is_sponsored_article(art):
-            continue
         url = art["url"].strip()
         existing = by_url.get(url)
         # Re-use existing if we already have fuller content
